@@ -11,7 +11,6 @@ from PySide6.QtGui import QKeySequence, QMouseEvent
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
 from n1cepdf.edit.objects import Comment, ImageBox, Ink, Markup, Shape, TextBox
-from n1cepdf.edit.session import default_style
 from n1cepdf.ui.edit_tools import MARKUP_TOOLS, TOOLS
 from tests.conftest import png_bytes, sha
 from tests.gui.test_gui import open_and_wait
@@ -93,9 +92,10 @@ def layer_objs(tab):
 # ------------------------------------------------------------------ 2A: toolbar, tools, shortcuts
 def test_editing_toolbar_loads_and_is_exclusive(qtbot, window, sample3):
     tab = prep(qtbot, window, sample3)
-    assert len(TOOLS) == 13 and {t.id for t in TOOLS} >= {
-        "select", "edit_text", "add_text", "edit_images", "add_image", "highlight", "underline", "strike",
+    assert {t.id for t in TOOLS} >= {
+        "select", "flow_text", "add_text", "edit_images", "add_image", "highlight", "underline", "strike",
         "draw", "shapes", "comment", "erase"}
+    assert "tool_edit_text" not in window.act
     for t in TOOLS:
         assert window.act["tool_" + t.id] in window.edit_toolbar.actions()
     for t in TOOLS:
@@ -175,10 +175,12 @@ def test_add_text_click_properties_and_save_roundtrip(qtbot, window, sample3, tm
 def test_edit_existing_text_john_to_michael_and_save(qtbot, window, rich, tmp_path, monkeypatch):
     before = sha(rich)
     tab = prep(qtbot, window, rich)
-    monkeypatch.setattr(tab.controller, "_ask_text_edit", lambda run: ("Hello, my name is Michael.", default_style(run)))
-    monkeypatch.setattr(tab.controller, "_confirm_plan", lambda plan: True)
-    tool(window, "edit_text")
+    tool(window, "flow_text")
     qtbot.mouseClick(tab.view.viewport(), LEFT, pos=view_pos(tab, 0, 80, 705))
+    qtbot.waitUntil(lambda: tab.controller.flow is not None, timeout=T)
+    editor = tab.controller.flow.editor
+    editor.setPlainText("Hello, my name is Michael.")
+    qtbot.keyClick(editor, Qt.Key.Key_Return, modifier=Qt.KeyboardModifier.ControlModifier)
     qtbot.waitUntil(lambda: tab.session.stack.can_undo, timeout=T)
     quiet(qtbot, tab)
     out = tmp_path / "michael.pdf"
@@ -191,31 +193,31 @@ def test_edit_existing_text_john_to_michael_and_save(qtbot, window, rich, tmp_pa
     assert "John" in pdfium.PdfDocument(tab.doc.snapshot_bytes())[0].get_textpage().get_text_range()
 
 
-def test_edit_existing_text_unicode_replacement_shows_warnings(qtbot, window, rich, tmp_path, monkeypatch):
+def test_inline_edit_existing_text_unicode(qtbot, window, rich, tmp_path, monkeypatch):
     tab = prep(qtbot, window, rich)
-    seen = []
-    monkeypatch.setattr(tab.controller, "_ask_text_edit",
-                        lambda run: ("Привет, меня зовут Ион. Țară", default_style(run)))
-    monkeypatch.setattr(tab.controller, "_confirm_plan", lambda plan: seen.append(plan) or True)
-    tool(window, "edit_text")
+    tool(window, "flow_text")
     qtbot.mouseClick(tab.view.viewport(), LEFT, pos=view_pos(tab, 0, 80, 705))
+    qtbot.waitUntil(lambda: tab.controller.flow is not None, timeout=T)
+    editor = tab.controller.flow.editor
+    editor.setPlainText("Привет, меня зовут Ион. Țară")
+    qtbot.keyClick(editor, Qt.Key.Key_Return, modifier=Qt.KeyboardModifier.ControlModifier)
     qtbot.waitUntil(lambda: tab.session.stack.can_undo, timeout=T)
     quiet(qtbot, tab)
-    assert seen and seen[0].mode == "replace" and any("not reused" in w for w in seen[0].warnings)
     out = tmp_path / "ru.pdf"
     save_as(qtbot, window, tab, out, monkeypatch)
     saved = text_of_file(out)
     assert "Привет" in saved and "Țară" in saved and "John" not in saved and b"John" not in out.read_bytes()
 
 
-def test_declined_plan_changes_nothing(qtbot, window, rich, monkeypatch):
+def test_cancel_inline_text_leaves_document_unchanged(qtbot, window, rich):
     tab = prep(qtbot, window, rich)
-    monkeypatch.setattr(tab.controller, "_ask_text_edit", lambda run: ("Привет", default_style(run)))
-    monkeypatch.setattr(tab.controller, "_confirm_plan", lambda plan: False)
-    tool(window, "edit_text")
+    tool(window, "flow_text")
     qtbot.mouseClick(tab.view.viewport(), LEFT, pos=view_pos(tab, 0, 80, 705))
-    qtbot.waitUntil(lambda: not tab.controller._planning and tab.controller.existing is not None, timeout=T)
-    qtbot.wait(300)
+    qtbot.waitUntil(lambda: tab.controller.flow is not None, timeout=T)
+    editor = tab.controller.flow.editor
+    editor.setPlainText("Discard this")
+    qtbot.keyClick(editor, Qt.Key.Key_Escape)
+    assert tab.controller.flow is None
     assert not tab.doc.modified and not tab.session.stack.can_undo
 
 
@@ -223,9 +225,9 @@ def test_unsupported_text_is_reported_not_faked(qtbot, window, rich, monkeypatch
     tab = prep(qtbot, window, rich)
     said = []
     tab.controller.status.connect(said.append)
-    tool(window, "edit_text")
+    tool(window, "flow_text")
     qtbot.mouseClick(tab.view.viewport(), LEFT, pos=view_pos(tab, 0, 500, 100))     # empty area
-    qtbot.waitUntil(lambda: any("No editable text" in s or "form XObject" in s for s in said), timeout=T)
+    qtbot.waitUntil(lambda: any("editable paragraph" in s for s in said), timeout=T)
     assert not tab.doc.modified
 
 
@@ -509,3 +511,223 @@ def test_edit_is_ignored_while_view_is_reloading(qtbot, window, sample3):
     send(tab, "press", view_pos(tab, 0, 100, 300))
     assert tab.controller._drag is None
     tab._reloading = False
+
+
+def test_flow_text_inline_preview_and_save(qtbot, window, tmp_path, monkeypatch):
+    from tests.unit.test_flow_text import flow_fixture
+
+    tab = prep(qtbot, window, flow_fixture(tmp_path / "original.pdf"))
+    tool(window, "flow_text")
+    click = view_pos(tab, 0, 61, 403)
+    qtbot.mouseClick(tab.view.viewport(), LEFT, pos=click)
+    qtbot.waitUntil(lambda: tab.controller.flow is not None, timeout=T)
+    flow = tab.controller.flow
+    assert flow.editor.isVisible() and flow.editor.hasFocus()
+    assert 0 < flow.editor.textCursor().position() < len(flow.editor.toPlainText())
+    qtbot.waitUntil(lambda: not flow.preview.pixmap().isNull(), timeout=T)
+    key = flow.preview.pixmap().cacheKey()
+    qtbot.keyClick(flow.editor, Qt.Key.Key_End, modifier=Qt.KeyboardModifier.ControlModifier)
+    qtbot.keyClick(flow.editor, Qt.Key.Key_Return)
+    qtbot.keyClicks(flow.editor, "A second line")
+    qtbot.keyClick(flow.editor, Qt.Key.Key_Return)
+    qtbot.keyClicks(flow.editor, "A third line")
+    qtbot.waitUntil(lambda: flow.preview.pixmap().cacheKey() != key and flow._job is None, timeout=T)
+    assert not tab.doc.modified
+
+    output = tmp_path / "reflowed.pdf"
+    save_as(qtbot, window, tab, output, monkeypatch)
+    assert tab.controller.flow is None
+    assert "A third line" in text_of_file(output)
+    quiet(qtbot, tab)
+    content = tab.session.inspect_page(0)
+    assert next(run.baseline[1] for run in content.runs if run.text.strip() == "Next paragraph") == pytest.approx(315)
+
+
+def test_flow_previews_continuation_and_saves_new_page(qtbot, window, tmp_path, monkeypatch):
+    from tests.unit.test_flow_text import flow_fixture
+
+    tab = prep(qtbot, window, flow_fixture(tmp_path / "overflow.pdf", link=False))
+    tool(window, "flow_text")
+    qtbot.mouseClick(tab.view.viewport(), LEFT, pos=view_pos(tab, 0, 61, 403))
+    qtbot.waitUntil(lambda: tab.controller.flow is not None, timeout=T)
+    flow = tab.controller.flow
+    flow.editor.setPlainText("\n".join(f"Continuation line {i:02d}" for i in range(29)))
+    qtbot.waitUntil(lambda: flow.continuations.isVisible(), timeout=T)
+    assert tab.doc.page_count == 2
+    output = tmp_path / "continued.pdf"
+    save_as(qtbot, window, tab, output, monkeypatch)
+    assert tab.doc.page_count == 3
+    assert "Continuation line 28" in text_of_file(output, page=1)
+    assert "Second page stays" in text_of_file(output, page=2)
+
+
+
+def test_flow_previews_and_saves_native_and_pending_annotations(qtbot, window, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QLabel
+    from tests.unit.test_flow_text import annotation_fixture
+
+    tab = prep(qtbot, window, annotation_fixture(tmp_path / "annotations.pdf"))
+    note = Comment(tab.doc.page_key(0), 211, 292, "Pending note", color=(0, 1, 0))
+    tab.session.add_object(note)
+    tool(window, "flow_text")
+    qtbot.mouseClick(tab.view.viewport(), LEFT, pos=view_pos(tab, 0, 61, 403))
+    qtbot.waitUntil(lambda: tab.controller.flow is not None, timeout=T)
+    flow = tab.controller.flow
+    flow.editor.setPlainText("\n".join(f"Continuation line {i:02d}" for i in range(29)))
+
+    def preview_shows_annotations():
+        panel = flow.continuations.widget()
+        if panel is None or not flow.continuations.isVisible():
+            return False
+        blue = yellow = green = False
+        for label in panel.findChildren(QLabel):
+            pixmap = label.pixmap()
+            if pixmap.isNull():
+                continue
+            image = pixmap.toImage()
+            for y in range(image.height()):
+                for x in range(image.width()):
+                    c = image.pixelColor(x, y)
+                    blue |= c.blue() > 160 and c.blue() > c.red() + 65 and c.blue() > c.green() + 40
+                    yellow |= c.red() > 220 and c.green() > 210 and c.blue() < 190
+                    green |= c.green() > 180 and c.red() < 95 and c.blue() < 95
+                if blue and yellow and green:
+                    return True
+        return False
+
+    qtbot.waitUntil(preview_shows_annotations, timeout=T)
+    assert tab.session.layer.get(note.id) == note
+    output = tmp_path / "continued_annotations.pdf"
+    save_as(qtbot, window, tab, output, monkeypatch)
+    assert tab.session.layer.get(note.id).page_key == tab.doc.page_key(1)
+    with pikepdf.open(output) as pdf:
+        assert not len(pdf.pages[0].obj.Annots)
+        annots = list(pdf.pages[1].obj.Annots)
+        link = next(a for a in annots if a.Subtype == "/Link")
+        assert link.Dest[0].objgen == pdf.pages[2].obj.objgen
+        assert {str(a.Contents) for a in annots if a.Subtype == "/Text"} == {"Review this part", "Pending note"}
+
+
+
+def test_flow_shows_acroform_field_in_continuation_preview(qtbot, window, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QLabel
+    from tests.unit.test_flow_text import form_fixture
+
+    tab = prep(qtbot, window, form_fixture(tmp_path / "with_field.pdf"))
+    tool(window, "flow_text")
+    qtbot.mouseClick(tab.view.viewport(), LEFT, pos=view_pos(tab, 0, 61, 403))
+    qtbot.waitUntil(lambda: tab.controller.flow is not None, timeout=T)
+    flow = tab.controller.flow
+    flow.editor.setPlainText("\n".join(f"Continuation line {i:02d}" for i in range(29)))
+
+    def field_is_visible():
+        panel = flow.continuations.widget()
+        if panel is None or not flow.continuations.isVisible():
+            return False
+        for label in panel.findChildren(QLabel):
+            pixmap = label.pixmap()
+            if pixmap.isNull():
+                continue
+            image = pixmap.toImage()
+            for y in range(0, image.height(), 2):
+                for x in range(0, image.width(), 2):
+                    color = image.pixelColor(x, y)
+                    if color.red() > 200 and color.blue() > 200 and color.green() < 80:
+                        return True
+        return False
+
+    qtbot.waitUntil(field_is_visible, timeout=T)
+    assert tab.doc.page_count == 2 and not tab.doc.modified
+    output = tmp_path / "continued_form.pdf"
+    save_as(qtbot, window, tab, output, monkeypatch)
+    with pikepdf.open(output) as pdf:
+        assert not len(pdf.pages[0].obj.Annots)
+        assert pdf.pages[1].obj.Annots[0].objgen == pdf.Root.AcroForm.Fields[0].Kids[0].objgen
+
+
+
+def test_flow_previews_into_existing_next_page(qtbot, window, tmp_path, monkeypatch):
+    from tests.unit.test_flow_text import flow_fixture
+
+    tab = prep(qtbot, window, flow_fixture(tmp_path / "existing_next.pdf", link=False, same_size=True))
+    successor = tab.doc.page_key(1)
+    tool(window, "flow_text")
+    qtbot.mouseClick(tab.view.viewport(), LEFT, pos=view_pos(tab, 0, 61, 403))
+    qtbot.waitUntil(lambda: tab.controller.flow is not None, timeout=T)
+    flow = tab.controller.flow
+    flow.editor.setPlainText("\n".join(f"Continuation line {i:02d}" for i in range(29)))
+    qtbot.waitUntil(lambda: flow.continuations.isVisible(), timeout=T)
+    assert tab.doc.page_count == 2 and not tab.doc.modified
+    output = tmp_path / "merged_next.pdf"
+    save_as(qtbot, window, tab, output, monkeypatch)
+    assert tab.doc.page_count == 2 and tab.doc.page_key(1) == successor
+    rendered = text_of_file(output, page=1)
+    assert "Continuation line 28" in rendered and "Second page stays" in rendered
+
+
+
+def test_fill_pdf_fields_on_page_and_reopen(qtbot, window, tmp_path, monkeypatch):
+    from reportlab.pdfgen.canvas import Canvas
+    from pikepdf.form import Form
+
+    source = tmp_path / "form.pdf"
+    pdf = Canvas(str(source), pagesize=(500, 490))
+    pdf.drawString(30, 450, "Form")
+    pdf.acroForm.textfield(name="name", x=35, y=360, width=240, height=26, value="Original")
+    pdf.acroForm.checkbox(name="approved", x=35, y=310, checked=False)
+    pdf.acroForm.choice(name="category", x=35, y=230, width=170, height=28,
+                        options=["One", "Two"], value="One", fieldFlags="combo")
+    pdf.save()
+    tab = prep(qtbot, window, source)
+
+    def click(x, y):
+        qtbot.mouseClick(tab.view.viewport(), LEFT, pos=view_pos(tab, 0, x, y))
+
+    click(70, 372)
+    qtbot.waitUntil(lambda: tab.controller.field_editor is not None, timeout=T)
+    editor = tab.controller.field_editor.widget
+    QApplication.clipboard().setText("Привет, Țară")
+    qtbot.keyClick(editor, Qt.Key.Key_V, Qt.KeyboardModifier.ControlModifier)
+    qtbot.keyClick(editor, Qt.Key.Key_Return)
+    quiet(qtbot, tab)
+    assert Form(tab.doc.pdf)["name"].value == "Привет, Țară"
+    widget = tab.doc.pdf.pages[0].obj.Annots[0]
+    rendered = widget.AP.N.read_bytes()
+    assert b"Original" not in rendered
+    assert tab.session.undo()
+    quiet(qtbot, tab)
+    assert Form(tab.doc.pdf)["name"].value == "Original"
+    assert b"Original" in widget.AP.N.read_bytes()
+    assert tab.session.redo()
+    quiet(qtbot, tab)
+    assert widget.AP.N.read_bytes() == rendered
+
+    click(40, 317)
+    quiet(qtbot, tab)
+    assert Form(tab.doc.pdf)["approved"].checked
+    assert tab.session.undo()
+    quiet(qtbot, tab)
+    assert not Form(tab.doc.pdf)["approved"].checked
+    assert tab.session.redo()
+    quiet(qtbot, tab)
+
+    click(68, 240)
+    qtbot.waitUntil(lambda: tab.controller.field_editor is not None, timeout=T)
+    combo = tab.controller.field_editor.widget
+    qtbot.waitUntil(lambda: combo.view().isVisible(), timeout=T)
+    item = combo.model().index(1, 0)
+    qtbot.mouseClick(combo.view().viewport(), LEFT, pos=combo.view().visualRect(item).center())
+    quiet(qtbot, tab)
+    assert Form(tab.doc.pdf)["category"].value == "Two"
+
+    click(70, 372)
+    qtbot.waitUntil(lambda: tab.controller.field_editor is not None, timeout=T)
+    tab.controller.field_editor.widget.setText("Привет, Țară!")
+    out = tmp_path / "filled.pdf"
+    save_as(qtbot, window, tab, out, monkeypatch)
+    close_saved_tab(qtbot, window, tab)
+    tab = open_and_wait(qtbot, window, out)
+    form = Form(tab.doc.pdf)
+    assert form["name"].value == "Привет, Țară!"
+    assert form["approved"].checked
+    assert form["category"].value == "Two"

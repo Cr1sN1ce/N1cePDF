@@ -7,6 +7,7 @@ the generation they were requested under so consumers can discard stale results.
 from __future__ import annotations
 import contextlib
 import ctypes
+import logging
 import threading
 from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -15,6 +16,7 @@ import pypdfium2 as pdfium
 import pypdfium2.raw as pdfium_c
 from .pdfium_lock import PDFIUM_LOCK
 
+log = logging.getLogger(__name__)
 _SUB = 16
 
 
@@ -59,6 +61,11 @@ class PageRenderer:
         self._lock = PDFIUM_LOCK  # shared by every renderer and by edit/preview code
         with PDFIUM_LOCK:
             self._doc = pdfium.PdfDocument(pdf_bytes)
+            if self._doc.get_formtype() == pdfium_c.FORMTYPE_ACRO_FORM:
+                try:
+                    self._doc.init_forms(pdfium_c.FPDF_FORMFILLINFO(version=2))
+                except pdfium.PdfiumError:
+                    log.warning("PDFium could not initialize AcroForm rendering")
         self._cache: OrderedDict[tuple, RenderedPage] = OrderedDict()
         self._cache_bytes = 0
         self._max = max_cache_bytes

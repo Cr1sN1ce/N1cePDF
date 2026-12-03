@@ -34,10 +34,41 @@ def test_welcome_visible_without_document(window):
 
 
 def test_open_button_works(qtbot, window, sample3, monkeypatch):
-    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *a, **k: (str(sample3), ""))
+    monkeypatch.setattr(QFileDialog, "getOpenFileNames", lambda *a, **k: ([str(sample3)], ""))
     qtbot.mouseClick(window.welcome.open_button, Qt.MouseButton.LeftButton)
     qtbot.waitUntil(lambda: window.tabs.count() == 1, timeout=T)
     assert not window.welcome.isVisible()
+
+
+def test_file_home_previews_filter_and_reopen(qtbot, window, sample3, ten):
+    first = open_and_wait(qtbot, window, sample3)
+    second = open_and_wait(qtbot, window, ten)
+    window.act["home"].trigger()
+    home = window.welcome
+    assert home.isVisible() and home.return_button.isVisible()
+    assert not window.act["close"].isEnabled()
+    assert home.recent_list.count() == 2
+    latest = home.recent_list.item(0)
+    assert latest.data(Qt.ItemDataRole.UserRole) == str(ten)
+    qtbot.waitUntil(lambda: latest.icon().cacheKey() != home._placeholder.cacheKey(), timeout=T)
+    home.search.setText(sample3.name)
+    assert latest.isHidden() and not home.recent_list.item(1).isHidden()
+    qtbot.mouseClick(home.return_button, Qt.MouseButton.LeftButton)
+    assert window.cur() is second and window.tabs.isVisible()
+    window.act["home"].trigger()
+    item = home.recent_list.item(1)
+    qtbot.waitUntil(lambda: home.recent_list.visualItemRect(item).isValid(), timeout=T)
+    qtbot.mouseClick(home.recent_list.viewport(), Qt.MouseButton.LeftButton,
+                     pos=home.recent_list.visualItemRect(item).center())
+    assert window.tabs.count() == 2 and window.tabs.isVisible()
+    assert window.cur() is first
+
+
+def test_file_picker_opens_multiple_pdfs(qtbot, window, sample3, ten, monkeypatch):
+    monkeypatch.setattr(QFileDialog, "getOpenFileNames", lambda *a, **k: ([str(sample3), str(ten)], ""))
+    qtbot.mouseClick(window.welcome.open_button, Qt.MouseButton.LeftButton)
+    qtbot.waitUntil(lambda: window.tabs.count() == 2, timeout=T)
+    assert set(window.recent.list()) == {str(sample3), str(ten)}
 
 
 def test_menu_bar_contains_expected_actions(window):

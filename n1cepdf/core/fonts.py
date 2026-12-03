@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from ..runtime import resource_path
 
 _FAMILIES = ["DejaVu Sans", "Liberation Sans", "Noto Sans", "Arial", "Segoe UI"]
 _FILES = ["DejaVuSans.ttf", "LiberationSans-Regular.ttf", "NotoSans-Regular.ttf",
@@ -44,6 +45,9 @@ def _fontconfig(family: str) -> Path | None:
 
 def find_unicode_font() -> Path | None:
     """First usable .ttf: fontconfig match (Linux), then a recursive scan of standard dirs."""
+    bundled = resource_path("assets/fonts/DejaVuSans.ttf")
+    if bundled.is_file():
+        return bundled
     wanted = {f.lower() for f in _FILES}
     for fam in _FAMILIES:
         p = _fontconfig(fam)
