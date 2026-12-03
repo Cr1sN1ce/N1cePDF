@@ -18,7 +18,7 @@ def test_ocr_dialog_edit_and_search(qtbot, window, tmp_path, monkeypatch):
     quiet(qtbot, tab)
     box, = tab.session.layer.all()
     assert box.text == 'Recognized line'
-    assert tab.controller.tool == 'edit_text'
+    assert tab.controller.tool == 'flow_text'
     qtbot.waitUntil(lambda: box.id in tab.controller.overlay.entries)
     send(tab, 'press', view_pos(tab, 0, 100, 610))
     send(tab, 'release', view_pos(tab, 0, 100, 610))

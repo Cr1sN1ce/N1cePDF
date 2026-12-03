@@ -288,6 +288,9 @@ class DocumentTab(QSplitter):
 
     # ---- lifecycle -----------------------------------------------------
     def shutdown(self) -> None:
+        self.controller.cancel_flow()
+        if self.controller.field_editor is not None:
+            self.controller.field_editor.close()
         self._closed = True
         self.view.tool_handler = None
         if self._on_session_event in self.session.listeners:

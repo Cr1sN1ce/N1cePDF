@@ -23,7 +23,7 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
 $Root = $PSScriptRoot
-$Version = '1.1.0'
+$Version = '1.1.7'
 $Total = 8
 
 function Step([int]$n, [string]$msg) { Write-Host ""; Write-Host "[$n/$Total] $msg" -ForegroundColor Cyan }
@@ -68,6 +68,11 @@ if (-not $iscc) {
 }
 if (-not $iscc) { Fail 'Inno Setup 6 (ISCC.exe) not found. Install it (winget install JRSoftware.InnoSetup) or set the ISCC environment variable.' }
 Write-Host "Inno Setup: $iscc"
+foreach ($f in 'tesseract.exe', 'tessdata\eng.traineddata', 'tessdata\rus.traineddata', 'tessdata\ron.traineddata') {
+    if (-not (Test-Path -LiteralPath (Join-Path 'vendor\tesseract' $f))) {
+        Fail 'Bundled OCR missing. Run packaging\prepare-ocr.ps1 -SevenZip <path-to-7z.exe> first (downloads files; no system installation).'
+    }
+}
 foreach ($f in 'main.py', 'packaging\N1cePDF.spec', 'packaging\N1cePDF.iss', 'assets\n1cepdf.ico', 'requirements\build.txt') {
     if (-not (Test-Path -LiteralPath $f)) { Fail "missing project file: $f" }
 }
@@ -76,10 +81,13 @@ foreach ($f in 'main.py', 'packaging\N1cePDF.spec', 'packaging\N1cePDF.iss', 'as
 Step 2 'Create/update the build virtual environment (.venv-build) and install dependencies'
 $venvPy = Join-Path $Root '.venv-build\Scripts\python.exe'
 if (-not (Test-Path -LiteralPath $venvPy)) { Invoke-Checked $py ($pyArgs + @('-m', 'venv', '.venv-build')) }
+New-Item -ItemType Directory -Force -Path 'build\tmp' | Out-Null
+$env:TEMP = Join-Path $Root 'build\tmp'
+$env:TMP = $env:TEMP
 Invoke-Checked $venvPy @('-m', 'pip', 'install', '--upgrade', 'pip')
 Invoke-Checked $venvPy @('-m', 'pip', 'install', '-r', 'requirements\build.txt')
 New-Item -ItemType Directory -Force -Path 'release' | Out-Null
-& $venvPy -m pip freeze | Set-Content -LiteralPath 'release\build-environment.txt' -Encoding ASCII   # exact versions used
+& $venvPy -m pip freeze | Set-Content -LiteralPath "release\build-environment-$Version.txt" -Encoding ASCII
 
 # ---------------------------------------------------------------------------------------------------------
 Step 3 'Run the automated tests (build stops on any failure)'
@@ -87,12 +95,18 @@ if ($SkipTests) {
     Write-Host 'WARNING: tests skipped by -SkipTests. Do not publish this build.' -ForegroundColor Yellow
 } else {
     if (-not $env:QT_QPA_PLATFORM) { $env:QT_QPA_PLATFORM = 'offscreen' }     # GUI tests run headless
-    Invoke-Checked $venvPy @('-m', 'pytest', '-q', '-p', 'no:cacheprovider')
+    $env:PATH = (Join-Path $Root 'vendor\tesseract') + ';' + $env:PATH
+    $env:TESSDATA_PREFIX = Join-Path $Root 'vendor\tesseract\tessdata'
+    Invoke-Checked $venvPy @('-m', 'pytest', '-q', '-p', 'no:cacheprovider', '--basetemp', ('build\pytest-' + [guid]::NewGuid().ToString('N')))
 }
 
 # ---------------------------------------------------------------------------------------------------------
 Step 4 'Build the standalone application with PyInstaller (onedir)'
-foreach ($d in 'build\pyinstaller', 'dist') { if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force } }
+foreach ($d in 'build\pyinstaller', 'dist') {
+    $target = [IO.Path]::GetFullPath((Join-Path $Root $d))
+    if (-not $target.StartsWith($Root + '\', [StringComparison]::OrdinalIgnoreCase)) { Fail "Unsafe output path: $target" }
+    if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force }
+}
 Invoke-Checked $venvPy @('-m', 'PyInstaller', 'packaging\N1cePDF.spec', '--noconfirm', '--clean',
     '--distpath', 'dist', '--workpath', 'build\pyinstaller')
 $exe = Join-Path $Root 'dist\N1cePDF\N1cePDF.exe'
@@ -102,7 +116,7 @@ Write-Host "Built dist\N1cePDF\N1cePDF.exe  (folder size: $mb MB)"
 
 # ---------------------------------------------------------------------------------------------------------
 Step 5 'Smoke-test the packaged executable (no Python on PATH)'
-& powershell -NoProfile -ExecutionPolicy Bypass -File 'packaging\smoke-test.ps1' -ExeDir 'dist\N1cePDF'
+& powershell -NoProfile -ExecutionPolicy Bypass -File 'packaging\smoke-test.ps1' -ExeDir 'dist\N1cePDF' -ReportPath "release\smoke-$Version.json"
 if ($LASTEXITCODE -ne 0) { Fail 'packaged smoke test failed (see messages above).' }
 
 # ---------------------------------------------------------------------------------------------------------
@@ -114,7 +128,7 @@ Invoke-Checked $iscc $isccArgs
 
 # ---------------------------------------------------------------------------------------------------------
 Step 7 'Verify the expected output'
-$setup = Join-Path $Root "release\N1cePDF-Setup-$Version-x64.exe"
+$setup = Join-Path $Root "release\N1cePDF-Setup-$Version.exe"
 if (-not (Test-Path -LiteralPath $setup)) { Fail "expected installer not found: $setup" }
 $size = [math]::Round((Get-Item -LiteralPath $setup).Length / 1MB, 1)
 $hash = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash
@@ -122,7 +136,7 @@ $hash | Set-Content -LiteralPath "$setup.sha256" -Encoding ASCII
 
 Step 8 'Optional installer test'
 if ($InstallTest) {
-    & powershell -NoProfile -ExecutionPolicy Bypass -File 'packaging\installer-test.ps1' -Installer $setup
+    & powershell -NoProfile -ExecutionPolicy Bypass -File 'packaging\verify-installer.ps1' -Installer $setup -AllowInstallAndUninstall
     if ($LASTEXITCODE -ne 0) { Fail 'installer test failed (see messages above).' }
 } else {
     Write-Host 'Skipped (add -InstallTest to install, smoke-test and uninstall for the current user).'

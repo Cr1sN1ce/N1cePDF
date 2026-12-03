@@ -204,7 +204,7 @@ class OcrDialog(QDialog):
                 count += 1
             if objects:
                 tab.session.push(MacroCommand('Распознать текст (OCR)', objects))
-                tab.controller.set_tool('edit_text')
+                tab.controller.set_tool('flow_text')
             message=f'OCR: {count} блоков. Выберите блок для редактирования.'
             if protected_legacy:
                 message+=f' Сохранено изменённых прежних блоков: {len(protected_legacy)}; их общая рамка не пересегментирована.'

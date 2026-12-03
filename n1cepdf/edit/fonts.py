@@ -12,8 +12,10 @@ import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from PIL import ImageFont
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFError, TTFont
+from ..runtime import resource_path
 
 PREFERRED = ["DejaVu Sans", "Liberation Sans", "Noto Sans", "Arial", "Segoe UI"]
 _FALLBACK_FAMILIES = ["DejaVu Sans", "Liberation Sans", "Noto Sans", "Arial", "Segoe UI", "Verdana", "Tahoma"]
@@ -92,7 +94,12 @@ def register(face: FontFace) -> str:
     if face.rl_name not in pdfmetrics.getRegisteredFontNames():
         if not embedding_allowed(face.path.read_bytes()):
             raise TTFError("Font embedding/subsetting is restricted by OS/2 fsType")
-        pdfmetrics.registerFont(TTFont(face.rl_name, str(face.path)))
+        font = TTFont(face.rl_name, str(face.path))
+        if "+" in face.family:
+            # ReportLab aliases fonts with the same PostScript name. A PDF
+            # subset must never replace the full installed face in that cache.
+            font.face.name += b"-" + face.rl_name.encode("ascii")
+        pdfmetrics.registerFont(font)
     return face.rl_name
 
 
@@ -128,7 +135,6 @@ def _scan() -> list[FontFace]:
             if p.is_file():
                 faces[p] = FontFace(fam, "bold" in st, "italic" in st or "oblique" in st, p)
     if not faces:
-        from PIL import ImageFont
         known = {name.lower():value for name,value in _KNOWN.items()}
         for d in _font_dirs():
             for hit in d.rglob("*.ttf"):
@@ -140,6 +146,10 @@ def _scan() -> list[FontFace]:
                     except (OSError,ValueError):
                         continue
                 faces[hit] = FontFace(*info,hit)
+    for path in resource_path("assets/fonts").glob("*.ttf"):
+        family, style = ImageFont.truetype(str(path), 12).getname()
+        faces[path] = FontFace(family, "bold" in style.lower(),
+                               any(value in style.lower() for value in ("italic", "oblique")), path)
     return list(faces.values())
 
 

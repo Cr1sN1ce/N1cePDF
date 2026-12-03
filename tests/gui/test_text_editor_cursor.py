@@ -139,18 +139,16 @@ def test_switching_equal_text_objects_resets_editor_undo(qtbot, window, sample3)
     assert editor.toPlainText() == 'shared'
 
 
-def test_native_pdf_text_dialog_keeps_cursor_and_saves(qtbot, window, sample3, tmp_path, monkeypatch):
-    from n1cepdf.ui.text_dialog import TextEditDialog
-    from tests.gui.test_edit_gui import quiet
+def test_inline_pdf_text_editor_keeps_cursor_and_saves(qtbot, window, sample3, tmp_path, monkeypatch):
+    from tests.gui.test_edit_gui import quiet, view_pos
     tab = prep(qtbot, window, sample3)
     run = tab.session.inspect_page(0).runs[0]
-    dialog = TextEditDialog(run, tab.session.catalog.families(), tab)
-    qtbot.addWidget(dialog)
-    dialog.show()
-    qtbot.waitExposed(dialog)
-    dialog.activateWindow()
-    editor = dialog.content
-    editor.setFocus()
+    window.act["tool_flow_text"].trigger()
+    l, b, r, t = run.bbox
+    qtbot.mouseClick(tab.view.viewport(), Qt.MouseButton.LeftButton,
+                     pos=view_pos(tab, 0, (l + r) / 2, (b + t) / 2))
+    qtbot.waitUntil(lambda: tab.controller.flow is not None)
+    editor = tab.controller.flow.editor
     qtbot.waitUntil(editor.hasFocus)
     editor.selectAll()
     for index, char in enumerate('Hello world', 1):
@@ -165,10 +163,8 @@ def test_native_pdf_text_dialog_keeps_cursor_and_saves(qtbot, window, sample3, t
     qtbot.keyClick(editor, Qt.Key.Key_V, Qt.KeyboardModifier.ControlModifier)
     assert editor.toPlainText() == 'Hello new world'
     assert editor.textCursor().position() == 10
-    dialog.accept()
-    text, style = dialog.result_values()
-    plan = tab.session.plan_text_edit(tab.doc.page_key(0), run, text, style)
-    tab.session.commit(plan)
+    qtbot.keyClick(editor, Qt.Key.Key_Return, Qt.KeyboardModifier.ControlModifier)
+    qtbot.waitUntil(lambda: tab.controller.flow is None)
     quiet(qtbot, tab)
     output = tmp_path/'native-edited.pdf'
     save_as(qtbot, window, tab, output, monkeypatch)

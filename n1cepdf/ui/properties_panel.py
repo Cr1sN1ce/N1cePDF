@@ -80,7 +80,7 @@ def _spin(lo: float, hi: float, step: float = 1.0, decimals: int = 1, suffix: st
 class PropertiesPanel(QWidget):
     object_changed = Signal(dict)       # {field: value} for the selected added object
     option_changed = Signal(str, object)
-    action_requested = Signal(str)      # edit_existing_text | apply_image | replace_image | delete_existing
+    action_requested = Signal(str)      # apply_image | replace_image | delete_existing
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
@@ -103,10 +103,9 @@ class PropertiesPanel(QWidget):
         self.page_image = self._build_image_page()
         self.page_shape = self._build_shape_page()
         self.page_simple = self._build_simple_page()
-        self.page_ex_text = self._build_existing_text_page()
         self.page_ex_image = self._build_existing_image_page()
         for p in (self.page_tool, self.page_text, self.page_image, self.page_shape, self.page_simple,
-                  self.page_ex_text, self.page_ex_image):
+                  self.page_ex_image):
             self.stack.addWidget(p)
         self.show_tool_options("browse", ToolOptions())
 
@@ -303,23 +302,6 @@ class PropertiesPanel(QWidget):
         self._simple_form = f
         return w
 
-    def _build_existing_text_page(self) -> QWidget:
-        w = QWidget()
-        f = QFormLayout(w)
-        self.ex_text = QLabel("")
-        self.ex_text.setWordWrap(True)
-        self.ex_font = QLabel("")
-        self.ex_mode = QLabel("")
-        self.ex_mode.setWordWrap(True)
-        f.addRow("Text", self.ex_text)
-        f.addRow("Font", self.ex_font)
-        f.addRow(self.ex_mode)
-        b = QPushButton("Edit text…")
-        b.clicked.connect(lambda: self.action_requested.emit("edit_existing_text"))
-        f.addRow(b)
-        self.ex_edit_button = b
-        return w
-
     def _build_existing_image_page(self) -> QWidget:
         w = QWidget()
         f = QFormLayout(w)
@@ -452,14 +434,6 @@ class PropertiesPanel(QWidget):
         finally:
             self._loading = False
 
-    def show_existing_text(self, text: str, font: str, size: float, native: bool) -> None:
-        self._object_id = None
-        self.title.setText("Existing text")
-        self.ex_text.setText(text)
-        self.ex_font.setText(f"{font}, {size:.1f} pt")
-        self.ex_mode.setText("Text-only changes are made in place (same font)." if native else
-                             "Embedded font: edits use remove-and-replace with a substituted font.")
-        self.stack.setCurrentWidget(self.page_ex_text)
 
     def show_existing_image(self, rect: tuple[float, float, float, float]) -> None:
         self._object_id = None

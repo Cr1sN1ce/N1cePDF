@@ -1,5 +1,36 @@
 # Changelog
 
+## 1.1.7
+
+- Fill text fields, checkboxes and lists on the PDF page.
+- Keep a single inline editing tool for existing PDF text.
+
+## 1.1.6
+
+- Reflow across compatible existing pages and keep links and markup attached to unchanged words.
+- Keep relocated AcroForm controls fillable after saving.
+
+## 1.1.5
+
+- Move links and annotations with page reflow and display them in the live continuation preview.
+
+## 1.1.4
+
+- Continue overflowing text and page objects on new pages, with a live continuation preview.
+
+## 1.1.3
+
+- Add inline paragraph editing with live page-local reflow and undo.
+
+## 1.1.2
+
+- Add File Home with recent PDF previews, file search, and multi-file opening.
+
+## 1.1.1
+
+- Reconstruct positioned PDF glyphs into editable lines and paragraphs, including text in tables and columns.
+- Click to edit a paragraph or Shift-click to edit one line. Saved replacements remain editable PDF text.
+
 ## 1.1.0
 
 - Fix page rasterization fallback rejecting consent unless every changed OCR block was flagged.

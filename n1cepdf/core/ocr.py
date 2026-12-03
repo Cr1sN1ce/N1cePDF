@@ -42,15 +42,31 @@ def _check(cancel):
 
 class Tesseract:
     def __init__(self, executable=None):
-        self.executable = executable or os.environ.get('N1CEPDF_TESSERACT') or shutil.which('tesseract')
+        from ..runtime import resource_path
+        bundled = resource_path('tesseract/tesseract.exe')
+        self.executable = (executable or os.environ.get('N1CEPDF_TESSERACT')
+                           or (str(bundled) if bundled.is_file() else None)
+                           or shutil.which('tesseract'))
+        self.environment = os.environ.copy()
+        self.directory = None
+        if self.executable and Path(self.executable).resolve() == bundled.resolve():
+            # MinGW Tesseract does not reliably decode Unicode environment paths.
+            # CreateProcessW accepts the Unicode working directory; model paths
+            # and image arguments inside the child remain ASCII.
+            self.directory = str(bundled.parent)
+            self.environment['TESSDATA_PREFIX'] = 'tessdata'
         if not self.executable:
             raise OcrError('Tesseract not found. Install Tesseract and add it to PATH, or set N1CEPDF_TESSERACT.')
 
-    def _run(self, args, cancel, timeout=120):
+    def _run(self, args, cancel, timeout=120, input_bytes=None):
         _check(cancel)
         try:
-            with tempfile.TemporaryFile() as output:
-                proc = subprocess.Popen([self.executable, *args], stdout=output, stderr=subprocess.STDOUT,
+            with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as source, tempfile.TemporaryFile() as errors:
+                if input_bytes is not None:
+                    source.write(input_bytes)
+                source.seek(0)
+                proc = subprocess.Popen([self.executable, *args], stdout=output, stderr=errors,
+                                        stdin=source, env=self.environment, cwd=self.directory,
                                         creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
                 try:
                     deadline = time.monotonic() + timeout
@@ -63,7 +79,9 @@ class Tesseract:
                     output.seek(0)
                     message = output.read().decode('utf-8', errors='replace')
                     if proc.returncode:
-                        raise OcrError('Tesseract failed: ' + message[-2000:])
+                        errors.seek(0)
+                        detail = errors.read().decode('utf-8', errors='replace')
+                        raise OcrError('Tesseract failed: ' + (message + detail)[-2000:])
                     return message
                 finally:
                     if proc.poll() is None:
@@ -76,12 +94,10 @@ class Tesseract:
         return set(self._run(['--list-langs'], cancel, 15).splitlines()[1:])
 
     def recognize(self, image, language, cancel):
-        with tempfile.TemporaryDirectory(prefix='n1cepdf-ocr-') as directory:
-            source = Path(directory) / 'page.png'
-            target = Path(directory) / 'result'
-            image.save(source)
-            self._run([str(source), str(target), '-l', language, '--dpi', '300', 'tsv'], cancel)
-            return (target.with_suffix('.tsv')).read_text('utf-8')
+        source = io.BytesIO()
+        image.save(source, format='PNG')
+        return self._run(['stdin', 'stdout', '-l', language, '--dpi', '300', 'tsv'],
+                         cancel, input_bytes=source.getvalue())
 
 
 def parse_lines(tsv, page, transform, native=()):

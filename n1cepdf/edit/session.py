@@ -34,9 +34,12 @@ class TextStyle:
 
 
 def default_style(run: pe.TextRun) -> TextStyle:
-    fam, bold, italic = guess_family(run.font_name)
+    fam, bold, italic = guess_family(run.font_name.split("+", 1)[-1] if run.sources or run.embedded else run.font_name)
+    leading = ((run.lines[0].baseline[1] - run.lines[1].baseline[1]) / run.font_size
+               if run.lines else 1.2)
     return TextStyle(fam, round(run.font_size, 2), bold, italic, tuple(round(c, 3) for c in run.color),
-                     char_spacing=run.char_spacing,horizontal_scale=run.horizontal_scale)
+                     line_spacing=round(leading, 2), char_spacing=round(run.char_spacing, 2),
+                     horizontal_scale=round(run.horizontal_scale, 2))
 
 
 @dataclass
@@ -213,9 +216,12 @@ class EditSession:
             content = pe.inspect_page(pdoc, i)
         finally:
             pdoc.close()
-        cur = next((r for r in content.runs if r.index == run.index and r.text.strip() == run.text.strip()), None)
+        cur = next((r for r in (*content.runs, *content.blocks) if r == run), None)
         if cur is None:
             raise EditRefused("The text on the page changed since it was selected. Select it again.")
+        if run.sources or (run.embedded and run.render_mode == 0 and not run.skewed and abs(run.rotation) < .1
+                           and min(run.matrix_scale) > 0):
+            return self._plan_grouped_text(key, i, rev, data, content, run, new_text, style)
         warnings = pe.describe_overlaps(pe.overlaps_for(content, run.index))
         base_style = default_style(run)
         style = style or base_style
@@ -305,6 +311,77 @@ class EditSession:
         plan.notes.append("The old text object is removed from the page content (not covered); the "
                           "replacement is real text in an embedded font.")
         plan.build = lambda: [C.ContentSwap(self, key, out, "Edit text"), C.AddObject(self, box, "Edit text")]
+        return plan
+
+    def _plan_grouped_text(self, key, i, rev, data, content, run, new_text, style):
+        from reportlab.pdfbase.pdfmetrics import stringWidth
+        from .writer import append_replacement_text
+
+        base = default_style(run)
+        style = style or base
+        old_lines = run.lines or (run,)
+        values = new_text.replace("\r\n", "\n").replace("\r", "\n").split("\n") if new_text else []
+        keep = {n for n, (old, value) in enumerate(zip(old_lines, values)) if old.text == value}
+        if style != base:
+            keep.clear()
+        targets = [target for n, line in enumerate(old_lines) if n not in keep for target in line.targets]
+        plan = EditPlan("Edit text" if values else "Delete text", "replace" if values else "delete-text",
+                        key, rev, run.text, new_text)
+        if not targets and len(values) == len(old_lines):
+            raise EditRefused("No changes.")
+        out = pe.remove_text_sources(data, i, content, targets) if targets else data
+        if values:
+            pending = "\n".join(value for n, value in enumerate(values) if n not in keep)
+            family = style.family
+            embedded = self.catalog.find(run.font_name, style.bold, style.italic)
+            from .fonts import covers
+            if (style.family == base.family and self.catalog.find(family, style.bold, style.italic) is None
+                    and embedded and not covers(embedded, pending)):
+                family = embedded.family
+            face, missing, note = self.catalog.resolve(family, style.bold, style.italic, pending)
+            if face is None or missing:
+                raise EditRefused("No available font covers the replacement text.")
+            if note:
+                plan.warnings.append(note)
+            original_family = run.font_name.split("+", 1)[-1].lower()
+            if (style == base and face.family != run.font_name
+                    and not original_family.startswith(face.family.replace(" ", "").lower())):
+                plan.warnings.append(f"Font '{face.family}' substitutes '{run.font_name}'.")
+            # PDFium's matrix already includes Tz. Apply only the relative
+            # change from the original setting when reconstructing the line.
+            hscale = 100 * run.matrix_scale[0] / run.matrix_scale[1]
+            if base.horizontal_scale > 0:
+                hscale *= style.horizontal_scale / base.horizontal_scale
+            draw_style = replace(style, size=run.font_size if style.size == base.size else style.size,
+                                 color=run.color if style.color == base.color else style.color,
+                                 char_spacing=style.char_spacing * run.matrix_scale[1],
+                                 horizontal_scale=hscale)
+            placements = []
+            for n, value in enumerate(values):
+                if n in keep or not value.strip():
+                    continue
+                anchor = old_lines[min(n, len(old_lines) - 1)]
+                x, y = anchor.baseline
+                if style.line_spacing != base.line_spacing:
+                    y = run.baseline[1] - n * draw_style.size * style.line_spacing
+                elif n >= len(old_lines):
+                    y -= (n - len(old_lines) + 1) * draw_style.size * style.line_spacing
+                width = (stringWidth(value, face.rl_name, draw_style.size)
+                         + max(0, len(value) - 1) * draw_style.char_spacing) * hscale / 100
+                if style.align == "center":
+                    x = (anchor.bbox[0] + anchor.bbox[2] - width) / 2
+                elif style.align == "right":
+                    x = anchor.bbox[2] - width
+                placements.append((value, x, y))
+                if x + width > run.bbox[2] + 2:
+                    plan.warnings.append("The replacement extends beyond the original text width.")
+            if len(values) > len(old_lines):
+                plan.warnings.append("Additional lines extend below the original block.")
+            if placements:
+                out = append_replacement_text(out, i, placements, face, draw_style, run.opacity)
+                pe.verify_replacement_text(out, i, placements)
+            plan.warnings = list(dict.fromkeys(plan.warnings))
+        plan.build = lambda: [C.ContentSwap(self, key, out, plan.title)]
         return plan
 
     def _width_warning(self, plan: EditPlan, run: pe.TextRun, new_text: str, style: TextStyle,

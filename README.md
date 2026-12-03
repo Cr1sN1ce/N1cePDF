@@ -7,8 +7,8 @@ unverified or unsupported.
 
 ## Install on Windows (end users)
 
-Run `N1cePDF-Setup-1.1.0-x64.exe`. No Python, pip or internet connection is needed — the installer bundles the
-Python runtime, Qt, PDFium and Python dependencies. Optional OCR requires separately installed Tesseract. The wizard offers:
+Run `N1cePDF-Setup-1.1.0.exe` (Windows x64). No Python, pip or internet connection is needed — the installer bundles the
+Python runtime, Qt, PDFium, Python dependencies and Tesseract with English, Russian and Romanian OCR models. The wizard offers:
 
 * **Destination folder** – default `%LOCALAPPDATA%\Programs\N1cePDF` (per-user, no administrator rights).
   Choose "all users" in the first dialog for `C:\Program Files\N1cePDF`; you can also browse or type any folder.
@@ -28,18 +28,31 @@ Logs (no document content) are written to `%LOCALAPPDATA%\N1cePDF\logs\n1cepdf.l
 
 Requirements on a Windows 10/11 x64 machine: Python 3.12+ (64-bit, with the `py` launcher) and
 [Inno Setup 6.3+](https://jrsoftware.org/isinfo.php) (`winget install JRSoftware.InnoSetup`). Internet is needed
-for the first run only (pip downloads packages).
+for the first run only (pip downloads packages). Prepare bundled OCR once with an existing 7-Zip executable:
+
+    powershell -ExecutionPolicy Bypass -File packaging\prepare-ocr.ps1 -SevenZip "C:\Program Files\7-Zip\7z.exe"
+
+This extracts the pinned upstream Tesseract archive into `vendor/tesseract` without installing it.
+Supplemental PDFium licence texts from the pypdfium2 5.15.2 source archive are retained in `vendor/licenses`.
 
     build-windows.bat
 
 (or `powershell -ExecutionPolicy Bypass -File build-windows.ps1`; the .bat only launches the .ps1). Options:
-`-Publisher "Your Name"` (shown in Installed apps; or set `N1CEPDF_PUBLISHER`), `-InstallTest` (also install,
-smoke-test and uninstall for the current user), `-SkipTests` (iteration only, never for a release).
+`-Publisher "Your Name"` (shown in Installed apps; or set `N1CEPDF_PUBLISHER`), `-InstallTest` (with explicit user
+approval, install/smoke-test/uninstall on a clean disposable Windows account or VM only; refuses existing
+N1cePDF registrations/directories/shortcuts), `-SkipTests` (iteration only, never for a release).
+
+Read-only installation-test preflight (does not launch Setup or an uninstaller):
+
+    powershell -ExecutionPolicy Bypass -File packaging\verify-installer.ps1 -Installer release\N1cePDF-Setup-1.1.0.exe -PreflightOnly
+
+Direct installation tests additionally require `-AllowInstallAndUninstall` after user approval.
+See [installer investigation and remaining verification](docs/windows-installer-audit-1.1.0.md).
 
 The script: 1 checks the environment → 2 creates `.venv-build` and installs `requirements/build.txt` →
 3 runs the full test suite and **stops on any failure** → 4 builds `dist\N1cePDF\` with PyInstaller (onedir, windowed,
 `packaging/N1cePDF.spec`) → 5 smoke-tests the packaged exe → 6 compiles `packaging/N1cePDF.iss` →
-7 verifies `release\N1cePDF-Setup-1.1.0-x64.exe` exists (writes a `.sha256` and `build-environment.txt` with the exact
+7 verifies `release\N1cePDF-Setup-1.1.0.exe` exists (writes a `.sha256` and `build-environment.txt` with the exact
 package versions used) → 8 optional install test. Then work through `docs/release-checklist.md`.
 
 Packaged-build smoke test on its own: `powershell -File packaging\smoke-test.ps1 -ExeDir dist\N1cePDF`
@@ -147,20 +160,21 @@ committed edits. Review every edit: font matching and background reconstruction 
 and this is **not secure redaction**. Pending OCR blocks participate in N1cePDF search.
 See [technical details and limitations](docs/ocr-quality.md).
 
-Tesseract is optional and installed separately; normal PDF features work without it.
+The Windows installer bundles Tesseract and the three OCR models. Source installations on other platforms
+use an external Tesseract executable; normal PDF features work without it.
 No cloud services, OCRmyPDF or Ghostscript are used. NumPy and headless OpenCV are Python
 dependencies installed through requirements/base.txt; no system OpenCV installation is needed.
 
 - Fedora: `sudo dnf install tesseract tesseract-langpack-eng tesseract-langpack-rus tesseract-langpack-ron`
 - Debian/Ubuntu: `sudo apt install tesseract-ocr tesseract-ocr-eng tesseract-ocr-rus tesseract-ocr-ron`
-- Windows 10/11: install a Windows Tesseract distribution, select English/Russian/Romanian
+- Windows 10/11 development from source: install a Windows Tesseract distribution, select English/Russian/Romanian
   language data and add its installation folder to PATH. Alternatively set the environment
   variable `N1CEPDF_TESSERACT` to the full path of `tesseract.exe` and restart N1cePDF.
   If traineddata is stored separately, set `TESSDATA_PREFIX` to its directory.
 
 Verify installation with `tesseract --list-langs`: `eng`, `rus`, `ron` must appear.
-The installer does not download or bundle Tesseract or traineddata. Release builders should
-verify external OCR discovery and missing-dependency messages on a clean Windows machine.
+The Windows installer performs no OCR downloads. Its smoke test removes external OCR environment
+overrides and checks recognition with the bundled English, Russian and Romanian models.
 
 Development: `python -m pip install -r requirements/dev.txt`, then `python main.py`.
 Tests: `QT_QPA_PLATFORM=offscreen python -m pytest` (Linux/headless); real OCR tests

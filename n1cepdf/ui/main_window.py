@@ -5,6 +5,7 @@ Windows so it cannot vanish into an absent global-menu applet; empty placeholder
 """
 from __future__ import annotations
 import logging
+import os
 import sys
 from pathlib import Path
 from PySide6.QtCore import QSize, Qt
@@ -44,10 +45,12 @@ class MainWindow(QMainWindow):
         self._sidebar_visible = True
         self._busy = 0
         self._closing = False
+        self._file_home = False
+        self._opening: set[str] = set()
         self.act: dict[str, QAction] = {}
 
         self.stack = QStackedWidget()
-        self.welcome = WelcomeWidget(self.recent)
+        self.welcome = WelcomeWidget(self.recent, self.runner)
         self.tabs = QTabWidget()
         self.tabs.setDocumentMode(True)
         self.tabs.setTabsClosable(True)
@@ -64,6 +67,7 @@ class MainWindow(QMainWindow):
         self.welcome.open_requested.connect(self.open_dialog)
         self.welcome.blank_requested.connect(self.create_blank)
         self.welcome.recent_requested.connect(self.open_path)
+        self.welcome.return_requested.connect(self.show_documents)
         self.tabs.tabCloseRequested.connect(self.close_tab)
         self.tabs.currentChanged.connect(lambda _i: self._update_ui())
         self._update_ui()
@@ -87,6 +91,7 @@ class MainWindow(QMainWindow):
     def _make_actions(self) -> None:
         K = QKeySequence.StandardKey
         add = self._add
+        add("home", "File &Home", self.show_file_home, None, "logo", "Go to File Home")
         add("open", "&Open…", self.open_dialog, K.Open, "open", "Open PDF (Ctrl+O)")
         add("save", "&Save", self.save, K.Save, "save", "Save (Ctrl+S)")
         add("save_as", "Save &As…", self.save_as, "Ctrl+Shift+S", None)
@@ -145,7 +150,7 @@ class MainWindow(QMainWindow):
         mb.setVisible(True)
         a = self.act
         spec = {
-            "&File": ["open", "save", "save_as", None, "close", None, "exit"],
+            "&File": ["home", "open", "save", "save_as", None, "close", None, "exit"],
             "&Edit": ["undo", "redo", None, "copy", "paste", "delete_selected", None, "select_all", None,
                       "cancel_edit"],
             "&View": ["zoom_in", "zoom_out", "fit_width", "fit_page", "actual", None, "prev", "next",
@@ -168,7 +173,7 @@ class MainWindow(QMainWindow):
         tb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         self.toolbar = tb
         a = self.act
-        for n in ("open", "save", "sidebar"):
+        for n in ("home", "open", "save", "sidebar"):
             tb.addAction(a[n])
         tb.addSeparator()
         tb.addAction(a["undo"])
@@ -269,10 +274,23 @@ class MainWindow(QMainWindow):
     def _error(self, title: str, text: str) -> None:
         QMessageBox.warning(self, title, text)
 
+    def show_file_home(self) -> None:
+        self._file_home = True
+        self._update_ui()
+
+    def show_documents(self) -> None:
+        self._file_home = False
+        self._update_ui()
+
     def _update_ui(self) -> None:
         t = self.cur()
-        has = t is not None
+        if t is None:
+            self._file_home = False
+        has = t is not None and not self._file_home
+        self.welcome.return_button.setVisible(t is not None)
         self.stack.setCurrentWidget(self.tabs if has else self.welcome)
+        self.toolbar.setVisible(has)
+        self.edit_toolbar.setVisible(has)
         doc_actions = ("save_as", "close", "copy", "select_all", "zoom_in", "zoom_out", "fit_width",
                        "fit_page", "actual", "sidebar", "prev", "next", "rotate", "insert", "delete",
                        "extract", "search", "properties", "page_spin", "page_total", "zoom_combo", "paste",
@@ -292,7 +310,8 @@ class MainWindow(QMainWindow):
             self.welcome.refresh()
             return
         self.act["ocr"].setEnabled(not t.busy and not t.reloading)
-        self.act["save"].setEnabled(t.doc.modified or t.doc.path is None)
+        self.act["save"].setEnabled(t.doc.modified or t.doc.path is None or t.controller.flow is not None
+                                    or t.controller.field_editor is not None)
         st = t.session.stack
         self.act["undo"].setEnabled(st.can_undo)
         self.act["redo"].setEnabled(st.can_redo)
@@ -301,6 +320,10 @@ class MainWindow(QMainWindow):
         self.act["tool_" + t.controller.tool].setChecked(True)
         self.act["properties_panel"].setChecked(t.panel.isVisibleTo(t))
         self.act["delete"].setEnabled(t.doc.page_count > 1)
+        if t.controller.flow is not None:
+            for action in ("undo", "redo", "rotate", "insert", "delete", "extract", "ocr",
+                           "paste", "delete_selected", "search", "select_all") + tuple("tool_" + tool.id for tool in TOOLS):
+                self.act[action].setEnabled(False)
         self.act["sidebar"].setChecked(t.sidebar.isVisibleTo(t))
         self._show_page(t.view.current_page, t.page_count)
         self._show_zoom(t.view.zoom)
@@ -336,16 +359,23 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ opening
     def open_dialog(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "Open PDF", "", "PDF documents (*.pdf);;All files (*)")
-        if path:
+        paths, _ = QFileDialog.getOpenFileNames(self, "Open PDFs", "", "PDF documents (*.pdf);;All files (*)")
+        for path in paths:
             self.open_path(path)
 
     def open_path(self, path, password: str | None = None) -> None:
         path = str(path)
         for t in self._tabs():
             if t.doc.path and same_file(path, t.doc.path):
-                self.tabs.setCurrentWidget(t)   # already open (a Save As re-binds the tab to its new file)
+                self.tabs.setCurrentWidget(t)
+                self.recent.add(path)
+                self.show_documents()
                 return
+
+        key = os.path.normcase(os.path.abspath(path))
+        if key in self._opening:
+            return
+        self._opening.add(key)
 
         def work(cancel):
             doc = PdfDocument.open(path, password)
@@ -355,8 +385,15 @@ class MainWindow(QMainWindow):
                 doc.close()
                 raise
 
-        self._run(work, lambda res: self._opened(path, res), lambda e: self._open_failed(path, e),
-                  f"Opening {Path(path).name}…")
+        def opened(res):
+            self._opening.discard(key)
+            self._opened(path, res)
+
+        def failed(error):
+            self._opening.discard(key)
+            self._open_failed(path, error)
+
+        self._run(work, opened, failed, f"Opening {Path(path).name}…")
 
     def _open_failed(self, path: str, err: Exception) -> None:
         self.statusBar().showMessage("Ready")
@@ -389,6 +426,7 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Ready")
 
     def _add_tab(self, doc: PdfDocument, renderer: PageRenderer) -> DocumentTab:
+        self._file_home = False
         tab = DocumentTab(doc, renderer, self.runner)
         tab.sidebar.setVisible(self._sidebar_visible)
         tab.page_changed.connect(lambda p, n, t=tab: self._on_tab_page(t, p, n))
@@ -462,6 +500,10 @@ class MainWindow(QMainWindow):
             self._save_tab(t, as_new=True)
 
     def _save_tab(self, tab: DocumentTab, as_new: bool, on_success=None, sync: bool = False) -> bool:
+        if tab.controller.field_editor is not None and not tab.controller.field_editor.finish():
+            return False
+        if tab.controller.flow is not None:
+            return tab.controller.flow.apply(lambda: self._save_tab(tab, as_new, on_success, sync))
         if tab.busy:
             self.statusBar().showMessage("Please wait for the current operation to finish.")
             return False
@@ -541,6 +583,16 @@ class MainWindow(QMainWindow):
         if tab.busy:
             self.statusBar().showMessage("Please wait for the current operation to finish.")
             return False
+        if tab.controller.field_editor is not None and not tab.controller.field_editor.finish():
+            return False
+        if tab.controller.flow is not None:
+            answer = QMessageBox.question(self, "Discard paragraph draft?",
+                                          "Discard the paragraph edits and close the document?",
+                                          QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
+                                          QMessageBox.StandardButton.Cancel)
+            if answer != QMessageBox.StandardButton.Discard:
+                return False
+            tab.controller.cancel_flow()
         if tab.doc.modified:
             answer = self._confirm_discard(tab.doc.display_name)
             if answer == "cancel":

@@ -19,12 +19,12 @@ from ..edit.geometry import Rect, point_in_rect
 from ..edit.objects import (Comment, EditObject, ImageBox, Ink, Markup, Shape, TextBox, bbox, moved, new_id,
                             with_rect)
 from ..edit.preview import display_bounds
-from ..edit.session import EditPlan, EditRefused, TextStyle, default_style
+from ..edit.session import EditPlan, EditRefused
 from ..edit.writer import fit_text_box
 from .edit_overlay import EditOverlay
 from .edit_tools import MARKUP_TOOLS, TOOL_BY_ID
 from .properties_panel import PropertiesPanel, ToolOptions
-from .text_dialog import EditPlanDialog, TextEditDialog
+from .text_dialog import EditPlanDialog
 
 log = logging.getLogger(__name__)
 MAX_IMAGE_BYTES = 50 * 1024 * 1024
@@ -86,7 +86,7 @@ class EditController(QObject):
         self.options = ToolOptions()
         fams = self.session.catalog.families()
         self.options.families = fams
-        for pref in ("Liberation Sans", "DejaVu Sans", "Noto Sans", "Arial"):
+        for pref in ("Liberation Sans", "Arial", "DejaVu Sans", "Noto Sans"):
             if pref in fams:
                 self.options.text_family = pref
                 break
@@ -97,6 +97,9 @@ class EditController(QObject):
         self.existing: ExistingSel | None = None
         self._drag: _Drag | None = None
         self._planning = False
+        self.flow = None
+        self.field_editor = None
+        self._preparing_flow = False
         self._clip: EditObject | None = None
         self._runs: dict[tuple, pe.PageContent] = {}
         self.view.tool_handler = self
@@ -119,8 +122,15 @@ class EditController(QObject):
 
     # ------------------------------------------------------------------ tools
     def set_tool(self, tool_id: str) -> None:
+        if self.field_editor is not None and not self.field_editor.finish():
+            self.tool_changed.emit(self.tool)
+            return
         if tool_id not in TOOL_BY_ID:
             raise ValueError(f"unknown tool {tool_id}")
+        if self.flow is not None and tool_id != self.tool:
+            self._say("Apply or cancel the active paragraph before changing tools.")
+            self.tool_changed.emit(self.tool)
+            return
         self._abort_drag()
         if tool_id != self.tool:
             self.deselect()
@@ -137,7 +147,13 @@ class EditController(QObject):
         self.tool_changed.emit(tool_id)
 
     def cancel(self) -> bool:
-        """Esc: abort a drag, else clear the selection, else leave the current tool."""
+        """Esc: abort the inline draft, drag or selection."""
+        if self.field_editor is not None:
+            self.field_editor.close()
+            return True
+        if self.flow is not None:
+            self.cancel_flow()
+            return True
         if self._drag is not None:
             self._abort_drag()
             return True
@@ -232,6 +248,10 @@ class EditController(QObject):
 
     # ------------------------------------------------------------------ session events
     def on_session_event(self, ev) -> None:
+        if self.field_editor is not None:
+            self.field_editor.close()
+        if self.flow is not None:
+            self.cancel_flow()
         if not ev.structural:
             self.overlay.sync()
         # structural: the view reloads asynchronously and emits `rebuilt`, which rebuilds the overlay
@@ -258,17 +278,29 @@ class EditController(QObject):
 
     # ------------------------------------------------------------------ mouse (called by DocumentView)
     def mouse_press(self, e) -> bool:
-        if self.tool == "browse" or self.tool in MARKUP_TOOLS:
+        if self.field_editor is not None:
+            self.field_editor.finish()
+            return True
+        if self.tool in MARKUP_TOOLS:
             return False
+        if self.flow is not None:
+            self._say("Apply this paragraph with Ctrl+Enter or cancel it with Esc.")
+            return True
         if self.tab.reloading:          # the view is being rebuilt after a structural edit: ignore input
             return True
         page, x, y, inside = self.view.locate(e.position().toPoint())
         if not inside:
-            if self.tool in ("select", "edit_images", "edit_text"):
+            if self.tool == "browse":
+                return False
+            if self.tool in ("select", "edit_images", "flow_text"):
                 self.deselect()
             return True
         tr = self._tr(page)
         px, py = tr.to_pdf(x, y)
+        if self.tool in ("browse", "flow_text") and self._press_form_field(page, px, py):
+            return True
+        if self.tool == "browse":
+            return False
         getattr(self, "_press_" + self.tool)(page, x, y, tr, px, py, e)
         return True
 
@@ -293,7 +325,7 @@ class EditController(QObject):
         return True
 
     def double_click(self, e) -> bool:
-        if self.tool in ("select", "edit_text"):
+        if self.tool in ("select", "flow_text"):
             o = self.selected_object()
             if isinstance(o, TextBox) and self.panel is not None:
                 self.panel.focus_text_editor()
@@ -526,7 +558,7 @@ class EditController(QObject):
         self.select(box)
 
     # ------------------------------------------------------------------ existing content (async)
-    def _with_page_content(self, page: int, cb) -> None:
+    def _with_page_content(self, page: int, cb, on_error=None) -> None:
         r = self.tab.renderer
         key = (id(r), page)
         if key in self._runs:
@@ -535,57 +567,114 @@ class EditController(QObject):
 
         def done(content) -> None:
             if r is not self.tab.renderer:
-                return                                       # the view was reloaded meanwhile
+                if on_error is not None:
+                    on_error(EditRefused("The page changed. Select the paragraph again."))
+                return
             self._runs[key] = content
             cb(content)
 
         self.tab.submit(lambda cancel: r.page_content(page), done,
-                        lambda err: self._say(f"Could not read the page content ({type(err).__name__})."))
+                        on_error or (lambda err: self._say(f"Could not read the page content ({type(err).__name__}).")))
 
-    def _press_edit_text(self, page, x, y, tr, px, py, e) -> None:
-        hit = self._hit_layer(self.tab.doc.page_key(page), px, py, (TextBox,))
+    def cancel_flow(self) -> None:
+        flow, self.flow = self.flow, None
+        if flow is not None:
+            flow.close()
+            self.tab.state_changed.emit()
+
+    def _press_form_field(self, page, px, py) -> bool:
+        from ..edit.form_fill import field_at
+        from .field_editor import FieldEditor
+
+        if self.tab.busy:
+            return False
+        try:
+            with self.tab.doc_lock:
+                hit = field_at(self.tab.doc.pdf, page, px, py)
+        except (EditRefused, ValueError, RuntimeError) as error:
+            self._say(str(error))
+            return True
+        if hit is None:
+            return False
+        if hit.kind == "checkbox":
+            self.fill_field(hit, not hit.value)
+        else:
+            self.field_editor = FieldEditor(self, page, hit)
+            self.tab.state_changed.emit()
+            key = "Ctrl+Enter" if hit.multiline else "Enter"
+            self._say(f"Fill the field on the page. {key} applies the value; Esc cancels.")
+        return True
+
+    def fill_field(self, hit, value, on_success=None) -> bool:
+        from ..edit.form_fill import FillField
+
+        if self.tab.busy or self.tab.reloading:
+            self._say("Please wait for the current operation to finish.")
+            return False
+        try:
+            with self.tab.doc_lock:
+                self.session.push(FillField(self.tab.doc, hit, value))
+        except (EditRefused, ValueError, RuntimeError, OSError) as error:
+            self._say(f"Could not fill the form field: {error}")
+            return False
+        if on_success:
+            on_success()
+        return True
+
+    def _press_flow_text(self, page, x, y, tr, px, py, e) -> None:
+        if self._preparing_flow or self._planning or self.tab.busy:
+            return
+        key = self.tab.doc.page_key(page)
+        hit = self._hit_layer(key, px, py, (TextBox,))
         if hit is not None:
             self.select(hit)
             if self.panel is not None:
                 self.panel.focus_text_editor()
             return
-        self._with_page_content(page, lambda c: self._pick_text(page, c, px, py))
+        line_only = bool(e.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+        pending = tuple(self.session.layer.on_page(key))
+        if any(not isinstance(obj, (Comment, Ink, Markup)) for obj in pending):
+            self._say("Pages with pending text, image or shape overlays use the existing Edit Text tool.")
+            return
+        revision = self.tab.doc.revision
+        self._preparing_flow = True
 
-    def _pick_text(self, page: int, content: pe.PageContent, px: float, py: float) -> None:
-        pad = 2.0
-        cands = [r for r in content.runs if point_in_rect(px, py, r.bbox, pad)]
-        if not cands:
-            forms = [o for o in content.objects if o.kind == "form" and point_in_rect(px, py, o.bbox, pad)]
-            self._say("This text is inside a form XObject and cannot be edited." if forms else
-                      "No editable text here (it may be part of an image, or converted to outlines).")
-            return
-        run = min(cands, key=lambda r: (r.bbox[2] - r.bbox[0]) * (r.bbox[3] - r.bbox[1]))
-        self.selected_id = None
-        self.existing = ExistingSel("text", page, self.tab.doc.page_key(page), run.bbox, run=run)
-        self.overlay.set_selection(page, run.bbox, resizable=False, dashed=True)
-        if self.panel is not None:
-            self.panel.show_existing_text(run.text, run.font_name or "unknown", run.font_size, run.native_ok)
-        self.selection_changed.emit(self.existing)
-        self.edit_selected_text()
+        def fail(error):
+            self._preparing_flow = False
+            self._say(str(error) if isinstance(error, EditRefused) else "Could not prepare this paragraph.")
 
-    def _ask_text_edit(self, run: pe.TextRun) -> tuple[str, TextStyle] | None:
-        dlg = TextEditDialog(run, self.options.families, self.tab)
-        if dlg.exec():
-            return dlg.result_values()
-        return None
+        def pick(content):
+            if self.tool != "flow_text" or revision != self.tab.doc.revision:
+                self._preparing_flow = False
+                return
+            lines = [r for r in content.runs if point_in_rect(px, py, r.bbox, 3.0)]
+            if not lines:
+                fail(EditRefused("Click an editable paragraph to start reflow."))
+                return
+            line = min(lines, key=lambda r: abs(py - (r.bbox[1] + r.bbox[3]) / 2))
+            run = line if line_only else next((block for block in content.blocks if line in block.lines), line)
 
-    def edit_selected_text(self) -> None:
-        ex = self.existing
-        if ex is None or ex.kind != "text":
-            return
-        res = self._ask_text_edit(ex.run)
-        if res is None:
-            return
-        text, style = res
-        if text == ex.run.text and style == default_style(ex.run):
-            self._say("No changes.")
-            return
-        self._run_plan(lambda: self.session.plan_text_edit(ex.key, ex.run, text, style))
+            def work(_cancel):
+                from ..edit.flow_text import prepare_flow
+                with self.tab.doc_lock:
+                    doc = self.tab.doc
+                    if revision != doc.revision:
+                        raise EditRefused("The page changed. Select the paragraph again.")
+                    data, crop, rotation = doc.snapshot_bytes(), doc.page_crop_box(page), doc.page_rotation(page)
+                    protected = frozenset(i - page for i, page_key in enumerate(doc.page_keys())
+                                          if i > page and self.session.layer.on_page(page_key))
+                return prepare_flow(data, run, crop, rotation, pending, protected_successors=protected)
+
+            def ready(draft):
+                self._preparing_flow = False
+                if self.tool == "flow_text" and revision == self.tab.doc.revision and not self.tab.reloading:
+                    from .inline_flow import InlineFlow
+                    self.flow = InlineFlow(self, draft, revision, (px, py))
+                    self.tab.state_changed.emit()
+
+            self.tab.submit(work, ready, fail)
+
+        self._with_page_content(page, pick, on_error=fail)
 
     def _press_edit_images(self, page, x, y, tr, px, py, e) -> None:
         sel = self.selected_object()
@@ -735,9 +824,7 @@ class EditController(QObject):
             except ValueError as exc:
                 self._inform("OCR segmentation",str(exc))
             return
-        if action == "edit_existing_text":
-            self.edit_selected_text()
-        elif action == "apply_image" and self.existing is not None and self.panel is not None:
+        if action == "apply_image" and self.existing is not None and self.panel is not None:
             ex, rect = self.existing, self.panel.existing_image_rect()
             self._run_plan(lambda: self.session.plan_image_edit(ex.key, ex.page, ex.info, rect))
         elif action == "replace_image" and self.existing is not None:

@@ -23,7 +23,9 @@ IS_WIN = sys.platform == "win32"
 # --- third-party packages that carry native libraries or data PyInstaller must not miss -------------
 datas, binaries, hiddenimports = [], [], []
 for pkg in ("pikepdf", "pypdfium2", "pypdfium2_raw", "cv2", "numpy"):          # qpdf / PDFium binaries + version data
-    d, b, h = collect_all(pkg)
+    d, b, h = collect_all(pkg, include_py_files=False,
+                          filter_submodules=lambda name: '.tests' not in name and '.testing' not in name and name != 'pikepdf.pdfa',
+                          exclude_datas=['**/tests/**', '**/testing/**'])
     datas += d
     binaries += b
     hiddenimports += h
@@ -35,7 +37,23 @@ binaries += sibling_libs(["pikepdf", "Pillow", "numpy", "opencv-python-headless"
 
 # --- application resources (read at run time through n1cepdf.runtime.resource_path) -----------------
 datas += [(str(ROOT / "assets" / "n1cepdf.png"), "assets"),
-          (str(ROOT / "assets" / "n1cepdf.ico"), "assets")]
+          (str(ROOT / "assets" / "n1cepdf.ico"), "assets"),
+          (str(ROOT / "assets" / "fonts"), "assets/fonts")]
+
+# Fail closed: Windows releases must work offline in all three supported languages.
+if IS_WIN:
+    ocr = ROOT / "vendor" / "tesseract"
+    for relative in ("tesseract.exe", "tessdata/eng.traineddata",
+                     "tessdata/rus.traineddata", "tessdata/ron.traineddata"):
+        if not (ocr / relative).is_file():
+            raise SystemExit(f"Missing bundled OCR component: {ocr / relative}")
+    for file in ocr.rglob("*"):
+        if file.is_file():
+            destination = str(Path("tesseract") / file.relative_to(ocr).parent)
+            if file.suffix.lower() in (".exe", ".dll"):
+                binaries.append((str(file), destination))
+            else:
+                datas.append((str(file), destination))
 
 # --- licence texts of everything we ship (LGPL/MPL/BSD notices travel with the binaries) ------------
 lic_datas, lic_problems = license_datas(
@@ -43,11 +61,17 @@ lic_datas, lic_problems = license_datas(
      "Pillow", "lxml", "packaging", "numpy", "opencv-python-headless"])
 datas += lic_datas
 for msg in lic_problems:
-    print(f"N1cePDF.spec WARNING (licences): {msg}")
+    if not (msg.startswith('pypdfium2 ') and (ROOT / 'vendor/licenses/pypdfium2').is_dir()):
+        print(f"N1cePDF.spec WARNING (licences): {msg}")
+if (ROOT / 'vendor/licenses').is_dir():
+    datas += [(str(ROOT / 'vendor/licenses'), 'licenses')]
+python_license = Path(sys.base_prefix) / 'LICENSE.txt'
+if python_license.is_file():
+    datas += [(str(python_license), 'licenses/Python')]
 
 # Qt modules the application never imports (it uses QtCore/QtGui/QtWidgets/QtSvg only). Excluding them
 # keeps their large DLLs out of the installer.
-EXCLUDES = ["tkinter", "pytest", "pytestqt", "_pytest", "IPython", "matplotlib", "numpy"] + [
+EXCLUDES = ["tkinter", "pytest", "pytestqt", "_pytest", "IPython", "matplotlib"] + [
     "PySide6." + m for m in (
         "QtWebEngineCore", "QtWebEngineWidgets", "QtWebEngineQuick", "QtWebChannel", "QtWebSockets", "QtWebView",
         "Qt3DCore", "Qt3DRender", "Qt3DInput", "Qt3DLogic", "Qt3DAnimation", "Qt3DExtras",

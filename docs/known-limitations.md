@@ -56,7 +56,7 @@
 - Private state retains unmodified overlay objects with word geometry against reconstructed base
   pixels. Other PDF editors can make this state stale by modifying the saved appearance.
 - Browse character selection addresses native PDF text. OCR block selection uses Edit Text/Select.
-- Tesseract and language packs remain external optional dependencies. Rendering itself cannot be
+- Source installations use external Tesseract; Windows installers bundle the engine and eng/rus/ron models. Rendering itself cannot be
   interrupted mid-render; Tesseract and font matching are cancellable.
 - Settled preview uses export rendering at the current device scale. While an asynchronous update
   is pending, an older frame can briefly remain; source image resolution still limits scan sharpness.

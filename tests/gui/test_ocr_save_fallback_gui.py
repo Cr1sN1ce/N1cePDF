@@ -113,7 +113,7 @@ def test_repeated_ocr_repairs_restored_common_frame_and_preserves_edits(qtbot,wi
     recognized=[obj for obj in tab.session.layer.all() if obj.id!=protected.id]
     assert len(recognized)==2 and recognized[0].x1<recognized[1].x0
     assert recognized[1].align=='right'
-    tab.controller.set_tool('edit_text')
+    tab.controller.set_tool('flow_text')
     for obj in recognized:
         pos=view_pos(tab,0,(obj.x0+obj.x1)/2,(obj.y0+obj.y1)/2)
         send(tab,'press',pos);send(tab,'release',pos)

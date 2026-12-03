@@ -59,12 +59,24 @@ class TextRun:
     char_spacing: float = 0.0
     horizontal_scale: float = 100.0
     spacing_known: bool = False
+    opacity: float = 1.0
+    render_mode: int = 0
+    matrix_scale: tuple[float, float] = (1.0, 1.0)
+    sources: tuple[tuple[int, str], ...] = ()
+    lines: tuple[TextRun, ...] = ()
+    mapped_text: str | None = None
+    advance_end: float | None = None
+
+    @property
+    def targets(self) -> tuple[tuple[int, str, str], ...]:
+        return tuple((i, "text", text) for i, text in (self.sources or ((self.index, self.text),)))
 
 
 @dataclass(frozen=True)
 class PageContent:
     objects: tuple[PageObjectInfo, ...]
     runs: tuple[TextRun, ...]
+    blocks: tuple[TextRun, ...] = ()
 
 
 @dataclass
@@ -75,11 +87,11 @@ class PageSwap:
 
 
 # ---------------------------------------------------------------- inspection
-def _fill_color(obj) -> tuple[float, float, float]:
+def _fill_color(obj) -> tuple[tuple[float, float, float], float]:
     r, g, b, a = (ctypes.c_uint() for _ in range(4))
     if pdfium_c.FPDFPageObj_GetFillColor(obj.raw, r, g, b, a):
-        return (r.value / 255.0, g.value / 255.0, b.value / 255.0)
-    return (0.0, 0.0, 0.0)
+        return (r.value / 255.0, g.value / 255.0, b.value / 255.0), a.value / 255.0
+    return (0.0, 0.0, 0.0), 1.0
 
 
 @contextlib.contextmanager
@@ -101,8 +113,8 @@ def _open_page(doc: pdfium.PdfDocument, page_index: int):
 @locked
 def inspect_page(doc: pdfium.PdfDocument, page_index: int) -> PageContent:
     """List top-level page objects and text runs. `doc` may be an already-open renderer document."""
-    with _open_page(doc, page_index) as (_page, _tp, objs):
-        content = _inspect(objs, page_index)
+    with _open_page(doc, page_index) as (_page, tp, objs):
+        content = _inspect(objs, page_index, tp)
     # PDFium has no public character-spacing getter. Read PDF text-state operators and
     # use them only when their show-text sequence maps unambiguously to inspected runs.
     out = io.BytesIO()
@@ -127,12 +139,35 @@ def inspect_page(doc: pdfium.PdfDocument, page_index: int) -> PageContent:
     if len(states) == len(content.runs):
         content = replace(content,runs=tuple(replace(run,char_spacing=spacing,horizontal_scale=scale,spacing_known=True)
                            for run,(spacing,scale) in zip(content.runs,states)))
-    return content
+    from .text_layout import group_text
+    return group_text(content)
 
 
-def _inspect(objs, page_index: int) -> PageContent:
+def _character_layout(objs, tp):
+    """Associate real Unicode characters and their advance boxes with top-level objects."""
+    if tp is None or not hasattr(pdfium_c, "FPDFText_GetTextObject"):
+        return {}, {}
+    indexes = {ctypes.addressof(o.raw.contents): i for i, o in enumerate(objs)
+               if o.type == pdfium_c.FPDF_PAGEOBJ_TEXT}
+    characters, ends = {}, {}
+    for char in range(tp.count_chars()):
+        obj = pdfium_c.FPDFText_GetTextObject(tp.raw, char)
+        index = indexes.get(ctypes.addressof(obj.contents)) if obj else None
+        if index is None or pdfium_c.FPDFText_IsGenerated(tp.raw, char) == 1:
+            continue
+        code = pdfium_c.FPDFText_GetUnicode(tp.raw, char)
+        if 0 < code <= 0x10FFFF and not 0xD800 <= code <= 0xDFFF:
+            characters.setdefault(index, []).append(chr(code))
+        rect = pdfium_c.FS_RECTF()
+        if pdfium_c.FPDFText_GetLooseCharBox(tp.raw, char, rect):
+            ends[index] = max(ends.get(index, rect.right), rect.right)
+    return characters, ends
+
+
+def _inspect(objs, page_index: int, tp=None) -> PageContent:
     infos: list[PageObjectInfo] = []
     runs: list[TextRun] = []
+    characters, ends = _character_layout(objs, tp)
     for i, o in enumerate(objs):
         bb = tuple(float(v) for v in o.get_bounds())
         infos.append(PageObjectInfo(i, KIND.get(o.type, "other"), bb))
@@ -144,12 +179,19 @@ def _inspect(objs, page_index: int) -> PageContent:
             base = (font.get_base_name() or "")
             m = o.get_matrix()
             rot = math.degrees(math.atan2(m.b, m.a))
-            skewed = abs(m.a * m.c + m.b * m.d) > 1e-3 * max(1.0, abs(m.a * m.d))
+            skewed = (m.a * m.d - m.b * m.c <= 0
+                      or abs(m.a * m.c + m.b * m.d) > 1e-3 * max(1.0, abs(m.a * m.d)))
             low = base.split("+", 1)[-1].lower()
             embedded = bool(font.is_embedded)
-            runs.append(TextRun(page_index, i, text, bb, base, float(o.get_font_size()), _fill_color(o),
+            color, opacity = _fill_color(o)
+            scale = (math.hypot(m.a, m.b), math.hypot(m.c, m.d))
+            runs.append(TextRun(page_index, i, text, bb, base, float(o.get_font_size()) * scale[1], color,
                                 embedded, rot, (float(m.e), float(m.f)),
-                                (not embedded) and low.startswith(_STD14), skewed))
+                                (not embedded) and low.startswith(_STD14), skewed,
+                                opacity=opacity, matrix_scale=scale,
+                                render_mode=pdfium_c.FPDFTextObj_GetTextRenderMode(o.raw),
+                                mapped_text="".join(characters[i]) if i in characters else None,
+                                advance_end=ends.get(i)))
         except Exception:  # noqa: BLE001 - a single odd text object must not break the page
             continue
     return PageContent(tuple(infos), tuple(runs))
@@ -224,7 +266,8 @@ def native_set_text(pdf_bytes: bytes, page_index: int, index: int, expected_old:
     # verify by re-reading the generated result
     chk = pdfium.PdfDocument(out)
     try:
-        run2 = [r for r in inspect_page(chk, page_index).runs if r.index == index]
+        with _open_page(chk, page_index) as (_page, _tp, objs):
+            run2 = [r for r in _inspect(objs, page_index).runs if r.index == index]
         if not run2 or _norm(run2[0].text) != _norm(new_text):
             raise EditRefused("Verification failed: the rewritten text did not read back correctly.")
     finally:
@@ -259,6 +302,116 @@ def remove_objects(pdf_bytes: bytes, page_index: int, targets: list[tuple[int, s
     finally:
         chk.close()
     return out
+
+
+@locked
+def remove_text_sources(data: bytes, page_index: int, content: PageContent, targets) -> bytes:
+    """Keep the original stream operators when each selected show has independent positioning."""
+    indexes = {i for i, _, _ in targets}
+    with pikepdf.open(io.BytesIO(data)) as pdf:
+        page = pdf.pages[page_index]
+        instructions = list(pikepdf.parse_content_stream(page))
+        shows = [i for i, instruction in enumerate(instructions)
+                 if str(instruction.operator) in ("Tj", "TJ", "'", '"')]
+        text_objects = [obj.index for obj in content.objects if obj.kind == "text"]
+        if len(shows) == len(text_objects) and all(str(instructions[i].operator) == "Tj" for i in shows):
+            removed = {pos for obj, pos in zip(text_objects, shows) if obj in indexes}
+            reset = True
+            safe = len(removed) == len(indexes)
+            for pos in range(len(instructions) - 1, -1, -1):
+                op = str(instructions[pos].operator)
+                if op in ("BT", "ET", "Td", "TD", "Tm", "T*"):
+                    reset = True
+                elif op == "Tj":
+                    if pos in removed and not reset:
+                        safe = False
+                        break
+                    if pos not in removed:
+                        reset = False
+            if safe:
+                page.obj.Contents = pdf.make_stream(pikepdf.unparse_content_stream(
+                    [instruction for pos, instruction in enumerate(instructions) if pos not in removed]))
+                out = io.BytesIO()
+                pdf.save(out)
+                result = out.getvalue()
+                # Check surviving text and coordinates against PDFium's interpretation of the original.
+                expected = [(o.kind, o.bbox) for o in content.objects if o.index not in indexes]
+                check = pdfium.PdfDocument(result)
+                try:
+                    with _open_page(check, page_index) as (_page, _tp, objs):
+                        actual = [(KIND.get(o.type, "other"), tuple(o.get_bounds())) for o in objs]
+                        if expected == actual:
+                            return result
+                finally:
+                    check.close()
+    return remove_objects(data, page_index, list(targets))
+
+
+@locked
+def reflow_objects(data: bytes, page_index: int, content: PageContent, targets,
+                   downstream: tuple[PageObjectInfo, ...], delta: float, *, drop=()) -> bytes:
+    """Delete the selected glyphs and translate the content below as PDF objects."""
+    indexes = {index for index, _, _ in targets} | set(drop)
+    moved = {info.index for info in downstream}
+    with pdfium.PdfDocument(data) as doc:
+        with _open_page(doc, page_index) as (page, _tp, objs):
+            if len(objs) != len(content.objects):
+                raise EditRefused("The page changed while preparing reflow.")
+            for index, _, text in targets:
+                _target(objs, index, text)
+            selected = [objs[index] for index in sorted(indexes)]
+            expected = []
+            for info in content.objects:
+                if info.index in indexes:
+                    continue
+                obj = objs[info.index]
+                text = obj.extract().strip() if info.kind == "text" else None
+                l, b, r, t = info.bbox
+                if info.index in moved:
+                    pdfium_c.FPDFPageObj_Transform(obj.raw, 1, 0, 0, 1, 0, delta)
+                    b, t = b + delta, t + delta
+                expected.append((info.kind, (l, b, r, t), text))
+            for obj in selected:
+                page.remove_obj(obj)
+            out = _save_bytes(doc, page)
+    with pdfium.PdfDocument(out) as check:
+        with _open_page(check, page_index) as (_page, _tp, objs):
+            if len(objs) != len(expected):
+                raise EditRefused("Reflow changed the number of unrelated page objects.")
+            for obj, (kind, bounds, text) in zip(objs, expected):
+                if (KIND.get(obj.type, "other") != kind
+                        or any(abs(a - b) > .1 for a, b in zip(obj.get_bounds(), bounds))
+                        or (text is not None and obj.extract().strip() != text)):
+                    raise EditRefused("Could not verify the positions and text of the moved content.")
+    return out
+
+
+@locked
+def verify_replacement_text(data: bytes, page_index: int, placements) -> None:
+    doc = pdfium.PdfDocument(data)
+    try:
+        with _open_page(doc, page_index) as (_page, _tp, objs):
+            # Font subset switches can produce several objects for one line.
+            pos = len(objs) - 1
+            for value, x, y in reversed(placements):
+                if not value.strip():
+                    continue
+                text = ""
+                start = None
+                while pos >= 0 and len(text.strip()) < len(value.strip()):
+                    obj = objs[pos]
+                    pos -= 1
+                    if obj.type != pdfium_c.FPDF_PAGEOBJ_TEXT:
+                        break
+                    matrix = obj.get_matrix()
+                    if abs(matrix.f - y) > .01:
+                        break
+                    start = matrix.e
+                    text = obj.extract() + text
+                if text.strip() != value.strip() or start is None or abs(start - x) > .01:
+                    raise EditRefused("Verification failed: replacement text or position did not read back correctly.")
+    finally:
+        doc.close()
 
 
 @locked

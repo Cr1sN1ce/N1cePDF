@@ -212,6 +212,55 @@ def build_overlay_pdf(box: Rect, objects: list[EditObject], cat: FontCatalog) ->
     return buf.getvalue(), warnings
 
 
+def append_replacement_text(data: bytes, page_index: int, lines, face, style, opacity: float) -> bytes:
+    """Append generated text operators at page level so saved replacements can be edited again."""
+    buf = io.BytesIO()
+    c = canvas.Canvas(buf)
+    _alpha(c, opacity)
+    c.setFillColorRGB(*style.color)
+    for value, x, y in lines:
+        if not value:
+            continue
+        obj = c.beginText(x, y)
+        obj.setFont(face.rl_name, style.size)
+        obj.setCharSpace(style.char_spacing)
+        obj.setHorizScale(style.horizontal_scale)
+        obj.textOut(value)
+        c.drawText(obj)
+    c.showPage()
+    c.save()
+    with pikepdf.open(io.BytesIO(data)) as pdf, pikepdf.open(io.BytesIO(buf.getvalue())) as overlay:
+        page = pdf.pages[page_index]
+        source = overlay.pages[0]
+        resources = pikepdf.Dictionary(page.Resources)
+        names = {}
+        for category in ("/Font", "/ExtGState"):
+            local = pikepdf.Dictionary(resources.get(category, pikepdf.Dictionary()))
+            for name, resource in source.Resources.get(category, {}).items():
+                n = 0
+                while (new_name := f"/N1ceText{n}") in local:
+                    n += 1
+                names[category, name] = pikepdf.Name(new_name)
+                if not resource.is_indirect:
+                    resource = overlay.make_indirect(resource)
+                local[new_name] = pdf.copy_foreign(resource)
+            if local:
+                resources[category] = local
+        ops = []
+        for operands, operator in pikepdf.parse_content_stream(source):
+            category = {"Tf": "/Font", "gs": "/ExtGState"}.get(str(operator))
+            args = list(operands)
+            if category:
+                args[0] = names[category, str(args[0])]
+            ops.append((args, operator))
+        page.obj.Resources = resources
+        page.contents_add(b"q\n", prepend=True)
+        page.contents_add(b"\nQ\nq\n" + pikepdf.unparse_content_stream(ops) + b"\nQ\n")
+        out = io.BytesIO()
+        pdf.save(out)
+        return out.getvalue()
+
+
 # ---------------------------------------------------------------- annotations
 def _form(pdf: pikepdf.Pdf, bbox: Rect, content: str, blend_multiply: bool = False, alpha: float = 1.0):
     gs = pikepdf.Dictionary(Type=pikepdf.Name.ExtGState, ca=alpha, CA=alpha)

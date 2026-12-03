@@ -18,7 +18,7 @@ def test_manual_split_and_merge_buttons_are_undoable(qtbot,window,tmp_path,monke
     tab=prep(qtbot,window,source)
     left,right=layout_objects(tab.doc,face)
     tab.session.add_object(left);tab.session.add_object(right)
-    tab.controller.set_tool('edit_text')
+    tab.controller.set_tool('flow_text')
     click_block(tab,left);assert tab.controller.selected_id==left.id
     click_block(tab,right);assert tab.controller.selected_id==right.id
     tab.controller.select(left)

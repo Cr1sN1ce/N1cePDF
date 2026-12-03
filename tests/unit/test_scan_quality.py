@@ -24,7 +24,11 @@ def make_scan(path, mode='RGB', background=(240,225,180), form=False):
     image = Image.new('RGB',(1200,600),background)
     face = default_catalog().find('DejaVu Sans',False,False) or default_catalog().faces[0]
     ImageDraw.Draw(image).text((100,90),'Original text',font=ImageFont.truetype(str(face.path),50),fill=(20,40,90))
-    if mode != 'RGB': image = image.convert(mode)
+    # A simple bilevel scan has a solid paper background. Pillow's default
+    # error diffusion turns the coloured paper into a complex stippled pattern,
+    # which correctly requires explicit inpainting consent in production.
+    if mode == '1': image = image.convert(mode, dither=Image.Dither.NONE)
+    elif mode != 'RGB': image = image.convert(mode)
     c = canvas.Canvas(str(path),pagesize=(600,300))
     if form: c.beginForm('scan')
     c.drawImage(ImageReader(image),0,0,600,300)

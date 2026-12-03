@@ -9,7 +9,7 @@ Legend: **[A]** is also covered by an automated script (`packaging\smoke-test.ps
 
 ## 0. Before you start
 - [ ] `build-windows.bat` finished with **BUILD SUCCEEDED** and all tests passed (no `-SkipTests`).
-- [ ] `release\N1cePDF-Setup-1.1.0-x64.exe` exists; its SHA-256 matches `release\...exe.sha256`.
+- [ ] `release\N1cePDF-Setup-1.1.0.exe` exists; its SHA-256 matches `release\...exe.sha256`.
 - [ ] Publisher set (`-Publisher`), `LICENSE` is final text, PDFium licence added to `THIRD_PARTY_NOTICES.md`.
 - [ ] Test files prepared: a normal multi-page PDF, one with images, an encrypted one, a ≥1000-page one, and
       files named `договор №1.pdf`, `Țară și România.pdf` and `my report (final) v2.pdf`, stored in folders whose
@@ -29,7 +29,7 @@ Legend: **[A]** is also covered by an automated script (`packaging\smoke-test.ps
 | 1.9 | **Start Menu shortcut disabled** (untick it, install) | No Start Menu entry. Both unticked → neither shortcut. | |
 | 1.10 | Last page | ☑ "Launch N1cePDF" ticked by default; finishing launches the app. Untick it → app does not launch. | |
 | 1.11 | Re-run the installer over the existing install | Upgrades cleanly in the same folder; shortcuts still correct; no duplicate Installed-apps entry. | |
-| 1.12 | Silent install `N1cePDF-Setup-1.1.0-x64.exe /VERYSILENT /CURRENTUSER` | Installs without UI; app is **not** launched. **[A]** | |
+| 1.12 | Silent install `N1cePDF-Setup-1.1.0.exe /VERYSILENT /CURRENTUSER` | Installs without UI; app is **not** launched. **[A]** | |
 
 ## 2. First launch and identity
 | # | Check | Expected | ✓/✗ |
@@ -86,8 +86,14 @@ Legend: **[A]** is also covered by an automated script (`packaging\smoke-test.ps
 | 5.6 | Reinstall after uninstall | Works; recent list present only if you kept settings. | |
 
 ## 6. Optional end-to-end automation (current-user install, then removed)
-    powershell -ExecutionPolicy Bypass -File packaging\installer-test.ps1 -Installer release\N1cePDF-Setup-1.1.0-x64.exe
-Must end with **INSTALLER TEST PASSED**. It covers 1.4, 1.6, 1.8, 1.12, 2.7, 4.1, 5.4 (files/shortcuts), 5.5 only.
+    powershell -ExecutionPolicy Bypass -File packaging\verify-installer.ps1 -Installer release\N1cePDF-Setup-1.1.0.exe -PreflightOnly
+
+This command is read-only. Actual install/uninstall testing requires separate user approval,
+`-AllowInstallAndUninstall`, and a clean disposable Windows account or VM. A different `/DIR`
+does not isolate the release AppId from a real installation. Upgrade testing needs a separate VM scenario.
+The approved actual test must end with **INSTALLER TEST PASSED**. Preflight only reports that no
+installation or removal was performed. The actual test covers 1.4, 1.6, 1.8, 1.12, 2.7, 4.1,
+5.4 (files/shortcuts), 5.5 only; it does not cover upgrading an existing installation.
 
 ## 7. Sign-off
 - [ ] All lines ✓ (list any waived item and why): ______________________________________
@@ -96,13 +102,13 @@ Must end with **INSTALLER TEST PASSED**. It covers 1.4, 1.6, 1.8, 1.12, 2.7, 4.1
 
 ## OCR release verification
 
-- [ ] Without Tesseract, normal PDF features work and OCR reports installation instructions.
+- [ ] With no system Tesseract installed, the Windows build recognizes eng/rus/ron using its bundled engine and models.
 - [ ] Windows PATH and N1CEPDF_TESSERACT discovery work, including paths with spaces/Unicode.
 - [ ] eng/rus/ron recognition and missing-language diagnostics work offline.
 - [ ] Scanned/mixed/rotated/cropped multipage PDFs: coordinates, progress and cancellation.
 - [ ] Edit/move/resize an OCR block, save, reopen, rerun OCR; new text is in image pixels, no visible OCR text layer.
 - [ ] Verify local background colour, inpainting/page-rasterization consent and source image resolution; do not describe this as redaction.
-- [ ] Repeat on Fedora desktop and Windows 10/11; installers do not bundle Tesseract.
+- [ ] Repeat on Fedora desktop (external Tesseract) and Windows 10/11 (bundled Tesseract).
 
 - [ ] Labels/counters split independently; right edge stays fixed; neighbour/gutter pixels remain unchanged.
 - [ ] Manual split/merge Undo/Redo and legacy resegmentation checkbox; words survive save/reopen.

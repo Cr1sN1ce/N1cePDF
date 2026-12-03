@@ -14,7 +14,8 @@
 param(
     [Parameter(Mandatory = $true)][string]$ExeDir,
     [int]$TimeoutSec = 240,
-    [switch]$NoGui
+    [switch]$NoGui,
+    [string]$ReportPath
 )
 $ErrorActionPreference = 'Stop'
 $exe = Join-Path (Resolve-Path -LiteralPath $ExeDir).Path 'N1cePDF.exe'
@@ -27,24 +28,30 @@ try {
     [void]$fs.Read($buf, 0, $buf.Length)
 } finally { $fs.Dispose() }
 $peOffset = [BitConverter]::ToInt32($buf, 0x3C)
+$machine = [BitConverter]::ToUInt16($buf, $peOffset + 4)
+if ($machine -ne 0x8664) {
+    Write-Host "FAIL: N1cePDF.exe is not an x64 executable." -ForegroundColor Red
+    exit 1
+}
 $subsystem = [BitConverter]::ToUInt16($buf, $peOffset + 24 + 68)
 if ($subsystem -ne 2) {
     Write-Host "FAIL: N1cePDF.exe subsystem is $subsystem (expected 2 = Windows GUI); a console window would appear." -ForegroundColor Red
     exit 1
 }
-Write-Host "ok   GUI subsystem executable (no console window)"
+Write-Host "ok   x64 GUI subsystem executable (no console window)"
 
 # --- 2. run the self-test with a scrubbed environment ----------------------------------------------------
 $result = Join-Path ([System.IO.Path]::GetTempPath()) ("n1cepdf-smoke-" + [guid]::NewGuid().ToString('N') + '.json')
+if ($ReportPath) { $result = [IO.Path]::GetFullPath($ReportPath) }
 $saved = @{}
-foreach ($n in 'PATH', 'PYTHONHOME', 'PYTHONPATH', 'VIRTUAL_ENV') { $saved[$n] = [Environment]::GetEnvironmentVariable($n, 'Process') }
+foreach ($n in 'PATH', 'PYTHONHOME', 'PYTHONPATH', 'VIRTUAL_ENV', 'N1CEPDF_TESSERACT', 'TESSDATA_PREFIX', 'QT_QPA_PLATFORM') { $saved[$n] = [Environment]::GetEnvironmentVariable($n, 'Process') }
 try {
     $sys32 = Join-Path $env:SystemRoot 'System32'
     [Environment]::SetEnvironmentVariable('PATH', "$sys32;$env:SystemRoot", 'Process')
-    foreach ($n in 'PYTHONHOME', 'PYTHONPATH', 'VIRTUAL_ENV') { [Environment]::SetEnvironmentVariable($n, $null, 'Process') }
+    foreach ($n in 'PYTHONHOME', 'PYTHONPATH', 'VIRTUAL_ENV', 'N1CEPDF_TESSERACT', 'TESSDATA_PREFIX', 'QT_QPA_PLATFORM') { [Environment]::SetEnvironmentVariable($n, $null, 'Process') }
     $argList = @('--self-test', ('"' + $result + '"'))
     if ($NoGui) { $argList += '--no-gui' }
-    $p = Start-Process -FilePath $exe -ArgumentList $argList -PassThru
+    $p = Start-Process -FilePath $exe -ArgumentList $argList -PassThru -WindowStyle Hidden
     $null = $p.Handle                               # keeps ExitCode readable on Windows PowerShell 5.1
     if (-not $p.WaitForExit($TimeoutSec * 1000)) {
         try { $p.Kill() } catch { }
@@ -65,7 +72,7 @@ foreach ($s in $report.steps) {
     if ($s.ok) { Write-Host ("ok   {0}  ({1}s)" -f $s.step, $s.seconds) }
     else { Write-Host ("FAIL {0}: {1}" -f $s.step, $s.detail) -ForegroundColor Red }
 }
-Remove-Item -LiteralPath $result -Force -ErrorAction SilentlyContinue
+if (-not $ReportPath) { Remove-Item -LiteralPath $result -Force -ErrorAction SilentlyContinue }
 if ($code -ne 0 -or -not $report.ok) { Write-Host "SMOKE TEST FAILED (exit code $code)" -ForegroundColor Red; exit 1 }
 Write-Host "SMOKE TEST PASSED - N1cePDF $($report.version), bundled Python $($report.python), frozen=$($report.frozen)" -ForegroundColor Green
 exit 0
