@@ -7,11 +7,13 @@ the generation they were requested under so consumers can discard stale results.
 from __future__ import annotations
 import contextlib
 import ctypes
+import io
 import logging
 import threading
 from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
+import pikepdf
 import pypdfium2 as pdfium
 import pypdfium2.raw as pdfium_c
 from .pdfium_lock import PDFIUM_LOCK
@@ -58,6 +60,7 @@ class RendererClosed(RuntimeError):
 
 class PageRenderer:
     def __init__(self, pdf_bytes: bytes, max_cache_bytes: int = 256 * 1024 * 1024, workers: int = 2):
+        self._pdf_bytes = pdf_bytes
         self._lock = PDFIUM_LOCK  # shared by every renderer and by edit/preview code
         with PDFIUM_LOCK:
             self._doc = pdfium.PdfDocument(pdf_bytes)
@@ -261,6 +264,22 @@ class PageRenderer:
         with self._lock:
             self._live()
             return pdfium_edit.inspect_page(self._doc, page)
+
+    def document_text_index(self, cancel: threading.Event):
+        """Read editable blocks from the whole document without serializing it for every page."""
+        from ..edit import pdfium_edit
+
+        pages = []
+        with pikepdf.open(io.BytesIO(self._pdf_bytes)) as source:
+            for page in range(len(source.pages)):
+                if cancel.is_set():
+                    return None
+                with self._lock:
+                    self._live()
+                    blocks = pdfium_edit.inspect_page(self._doc, page, source_pdf=source).blocks
+                ordered = sorted(blocks, key=lambda run: (-run.bbox[3], run.bbox[0]))
+                pages.append((ordered, "" if ordered else self.page_text(page).strip()))
+        return pages
 
     def selection_rects_px(self, page: int, w: float, h: float, start: int, end: int):
         """Line-merged device rects covering chars start..end (inclusive)."""

@@ -3,10 +3,11 @@ from __future__ import annotations
 import logging
 import threading
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import QSplitter, QWidget
+from PySide6.QtWidgets import QSplitter, QTreeWidgetItem, QWidget
 from ..core.document import PdfDocument
 from ..core.renderer import PageRenderer, SearchHit
 from ..edit.session import ChangeEvent, EditSession
+from ..edit.objects import TextBox
 from .document_view import DocumentView
 from .edit_controller import EditController
 from .properties_panel import PropertiesPanel
@@ -37,6 +38,11 @@ class DocumentTab(QSplitter):
         self._handles: set[TaskHandle] = set()
         self._search_handle: TaskHandle | None = None
         self._outline_handle: TaskHandle | None = None
+        self._text_handle: TaskHandle | None = None
+        self._text_revision = None
+        self._text_requested = False
+        self._text_renderer: PageRenderer | None = None
+        self._text_pages = None
         self._reloading = False
         self._closed = False
 
@@ -63,6 +69,8 @@ class DocumentTab(QSplitter):
         self.sidebar.search.search_requested.connect(self.start_search)
         self.sidebar.search.result_activated.connect(self.view.highlight_result)
         self.sidebar.search.cleared.connect(self.clear_search)
+        self.sidebar.currentChanged.connect(self._refresh_document_text)
+        self.sidebar.document_text.itemActivated.connect(self._edit_document_block)
         self.view.page_changed.connect(self._on_page_changed)
         self.view.zoom_changed.connect(self.zoom_changed)
         self.view.selection_changed.connect(self.selection_changed)
@@ -125,6 +133,80 @@ class DocumentTab(QSplitter):
         self._outline_handle = self._submit(
             lambda cancel: r.outline(),
             lambda entries: self.sidebar.bookmarks.set_outline(entries) if r is self.renderer else None)
+
+    def show_document_text(self) -> None:
+        self.sidebar.show()
+        self.sidebar.setCurrentWidget(self.sidebar.document_text)
+        self._refresh_document_text()
+
+    def prepare_document_text(self) -> None:
+        self._text_requested = True
+        self._refresh_document_text()
+
+    def _refresh_document_text(self, *_args) -> None:
+        tree = self.sidebar.document_text
+        visible = self.sidebar.currentWidget() is tree
+        if self.reloading or (not self._text_requested and not visible):
+            return
+        renderer = self.renderer
+        if self._text_renderer is renderer:
+            if visible and self._text_pages is not None and self._text_revision != self.doc.revision:
+                self._show_indexed_text()
+            return
+        if self._text_handle is not None:
+            self._text_handle.cancel()
+        self._text_renderer = renderer
+        self._text_pages = None
+        self._text_revision = None
+        tree.clear()
+        tree.addTopLevelItem(QTreeWidgetItem(["Reading text from all pages…"]))
+
+        def ready(pages):
+            if pages is None or renderer is not self.renderer or self.reloading:
+                return
+            self._text_handle = None
+            self._text_pages = pages
+            if self.sidebar.currentWidget() is tree:
+                self._show_indexed_text()
+
+        def failed(error):
+            if renderer is self._text_renderer:
+                self._text_handle = None
+                self._text_renderer = None
+                tree.clear()
+                tree.addTopLevelItem(QTreeWidgetItem([f"Could not read document text ({type(error).__name__})"]))
+
+        self._text_handle = self._submit(renderer.document_text_index, ready, failed)
+
+    def _show_indexed_text(self) -> None:
+        tree = self.sidebar.document_text
+        self._text_revision = self.doc.revision
+        keys = self.doc.page_keys()
+        tree.clear()
+        for page, (blocks, plain_text) in enumerate(self._text_pages):
+            parent = QTreeWidgetItem([f"Page {page + 1}"])
+            tree.addTopLevelItem(parent)
+            overlays = (o for o in self.session.layer.on_page(keys[page]) if isinstance(o, TextBox))
+            for block in (*blocks, *overlays):
+                value = block.text.strip()
+                if value:
+                    item = QTreeWidgetItem([" ".join(value.split())])
+                    item.setToolTip(0, value)
+                    item.setData(0, Qt.ItemDataRole.UserRole, (page, block))
+                    parent.addChild(item)
+            if plain_text:
+                item = QTreeWidgetItem([" ".join(plain_text.split())])
+                item.setToolTip(0, plain_text)
+                parent.addChild(item)
+            elif not parent.childCount():
+                parent.addChild(QTreeWidgetItem(["No text layer. Use OCR for scanned pages."]))
+            parent.setExpanded(page == self.view.current_page)
+
+    def _edit_document_block(self, item, _column) -> None:
+        entry = item.data(0, Qt.ItemDataRole.UserRole)
+        if entry is not None and self._text_revision == self.doc.revision and self._can_edit():
+            page, block = entry
+            self.controller.open_document_block(page, block)
 
     def start_ocr(self):
         if self._can_edit():
@@ -242,6 +324,7 @@ class DocumentTab(QSplitter):
             self._after_edit(min(self.view.current_page, max(0, self.doc.page_count - 1)))
         else:
             self.invalidate_search(SEARCH_STALE)
+            self._refresh_document_text()
             self.state_changed.emit()
 
     def toggle_properties(self, visible: bool | None = None) -> None:
@@ -269,6 +352,7 @@ class DocumentTab(QSplitter):
             self.sidebar.thumbs.set_renderer(new_renderer, new_renderer.page_sizes())
             self.invalidate_search(SEARCH_STALE)
             self._load_outline()
+            self._refresh_document_text()
             old.close()
             self.state_changed.emit()
 

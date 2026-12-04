@@ -105,6 +105,7 @@ class MainWindow(QMainWindow):
         add("delete_selected", "&Delete Selected", self.delete_selected, K.Delete)
         add("cancel_edit", "Cancel Operation", self.cancel_edit, "Esc")
         add("select_all", "Select &All", self.select_all, K.SelectAll)
+        add("document_text", "Document &Text", lambda: self._with_tab(lambda t: t.show_document_text()), None)
         add("properties_panel", "&Properties Panel", self.toggle_properties, "F10", None, "Show/hide the Properties panel (F10)",
             checkable=True)
         self.act["properties_panel"].setChecked(True)
@@ -152,7 +153,7 @@ class MainWindow(QMainWindow):
         spec = {
             "&File": ["home", "open", "save", "save_as", None, "close", None, "exit"],
             "&Edit": ["undo", "redo", None, "copy", "paste", "delete_selected", None, "select_all", None,
-                      "cancel_edit"],
+                      "document_text", "cancel_edit"],
             "&View": ["zoom_in", "zoom_out", "fit_width", "fit_page", "actual", None, "prev", "next",
                       None, "sidebar"],
             "&Document": ["rotate", "insert", "delete", None, "extract", "merge"],
@@ -294,7 +295,7 @@ class MainWindow(QMainWindow):
         doc_actions = ("save_as", "close", "copy", "select_all", "zoom_in", "zoom_out", "fit_width",
                        "fit_page", "actual", "sidebar", "prev", "next", "rotate", "insert", "delete",
                        "extract", "search", "properties", "page_spin", "page_total", "zoom_combo", "paste",
-                       "delete_selected", "cancel_edit", "properties_panel", "ocr") + tuple("tool_" + t.id for t in TOOLS)
+                       "delete_selected", "cancel_edit", "properties_panel", "ocr", "document_text") + tuple("tool_" + t.id for t in TOOLS)
         for n in doc_actions:
             self.act[n].setEnabled(has)
         for n in ("merge", "open", "exit", "about"):
@@ -322,7 +323,8 @@ class MainWindow(QMainWindow):
         self.act["delete"].setEnabled(t.doc.page_count > 1)
         if t.controller.flow is not None:
             for action in ("undo", "redo", "rotate", "insert", "delete", "extract", "ocr",
-                           "paste", "delete_selected", "search", "select_all") + tuple("tool_" + tool.id for tool in TOOLS):
+                           "paste", "delete_selected", "search", "select_all") + tuple(
+                               "tool_" + tool.id for tool in TOOLS if tool.id != "add_image"):
                 self.act[action].setEnabled(False)
         self.act["sidebar"].setChecked(t.sidebar.isVisibleTo(t))
         self._show_page(t.view.current_page, t.page_count)

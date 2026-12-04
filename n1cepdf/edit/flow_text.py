@@ -15,7 +15,7 @@ from .flow_annotations import AnnotationBand, AnnotationMove, annotation_bands, 
 from .fonts import FontCatalog, metrics
 from .geometry import Rect
 from .flow_anchors import anchored_moves
-from .objects import Comment, Ink, Markup, bbox, moved
+from .objects import Comment, ImageBox, Ink, Markup, bbox, moved
 from .session import TextStyle, default_style
 from .writer import append_replacement_text, apply_layer, wrap_text
 
@@ -41,7 +41,7 @@ class FlowPage:
     downstream: tuple[pe.PageObjectInfo, ...]
     style: TextStyle
     annotations: tuple[AnnotationBand, ...]
-    pending: tuple[Comment | Ink | Markup, ...]
+    pending: tuple[Comment | ImageBox | Ink | Markup, ...]
     reuse_next: bool
     anchors: tuple
     protected_successors: frozenset[int]
@@ -68,29 +68,41 @@ class FlowPage:
             lines = wrap_text(value, face.rl_name, self.style.size, self.width,
                               self.style.char_spacing, self.style.horizontal_scale) if value.strip() else []
         delta = (len(self.lines) - len(lines)) * self.leading
+        if lines and value != self.text:
+            last_bottom = self.run.baseline[1] - (len(lines) - 1) * self.leading
+            last_bottom += metrics(face)[1] * self.style.size
+            following_tops = [obj.bbox[3] for obj in self.downstream if obj.kind == "text"]
+            if following_tops:
+                # Ink bounds can overlap on tightly set baselines. Preserve
+                # the following line and make room for the replacement's descenders.
+                delta = min(delta, last_bottom - max(following_tops) - .25)
         return face, lines, delta, note
 
     def build(self, value: str, catalog: FontCatalog, *, preview: bool = False):
         face, lines, delta, note = self.layout(value, catalog)
         x, y = self.run.baseline
+        placements = [(line, x, y - i * self.leading) for i, line in enumerate(lines)]
+        return self.build_placements(face, placements, delta, note, preview=preview,
+                                     relocate_anchors=value != self.text)
+
+    def build_placements(self, face, placements, delta, note, *, preview=False, relocate_anchors=True):
         descent = metrics(face)[1] * self.style.size
-        if ((lines and y - (len(lines) - 1) * self.leading + descent < self.crop[1])
+        if ((placements and placements[-1][2] + descent < self.crop[1])
                 or any(obj.bbox[1] + delta < self.crop[1] - .01 for obj in self.downstream)
                 or any(band.bbox[1] + delta < self.crop[1] for band in self.annotations)):
-            return self.paginate(face, lines, delta, note, descent, preview)
+            return self.paginate(face, placements, delta, note, descent, preview)
         targets = self.run.targets
         if delta and self.downstream:
             data = pe.reflow_objects(self.data, self.run.page, self.content, targets, self.downstream, delta)
         else:
             data = pe.remove_text_sources(self.data, self.run.page, self.content, targets)
         moves = tuple(AnnotationMove(band, 0, delta) for band in self.annotations) if delta else ()
-        if self.anchors and value != self.text:
+        if self.anchors and relocate_anchors:
             moves += anchored_moves(self.anchors, self.lines,
-                                    [(0, text, x, y - i * self.leading) for i, text in enumerate(lines)],
+                                    [(0, text, x, y) for text, x, y in placements],
                                     face, self.style)
-        if not preview and lines:
-            x, y = self.run.baseline
-            placements = [(text, x, y - i * self.leading) for i, text in enumerate(lines) if text.strip()]
+        if not preview and placements:
+            placements = [(text, x, y) for text, x, y in placements if text.strip()]
             data = append_replacement_text(data, self.run.page, placements, face, self.style, self.run.opacity)
             pe.verify_replacement_text(data, self.run.page, placements)
         if moves or (preview and self.pending):
@@ -112,9 +124,8 @@ class FlowPage:
                 by_page.setdefault(self.run.page + offset, []).append(moved(obj, 0, dy))
             apply_layer(pdf, by_page)
 
-    def paginate(self, face, lines, delta, note, descent, preview):
+    def paginate(self, face, replacement, delta, note, descent, preview):
         page = self.run.page
-        x, y = self.run.baseline
         floor, ceiling = self.crop[1] + 12, self.crop[3] - 12
         groups = [[]]
         placements = [[]]
@@ -130,8 +141,7 @@ class FlowPage:
             placements.append([])
             offset = ceiling - top
 
-        for i, text in enumerate(lines):
-            baseline = y - i * self.leading
+        for text, x, baseline in replacement:
             advance(baseline + descent, baseline + self.style.size)
             placements[-1].append((text, x, baseline + offset))
 
@@ -207,8 +217,8 @@ class FlowPage:
 
 
 class ReflowSwap(ContentSwap):
-    def __init__(self, session, key, result: FlowBuild):
-        super().__init__(session, key, result.data, "Reflow text")
+    def __init__(self, session, key, result: FlowBuild, title="Reflow text"):
+        super().__init__(session, key, result.data, title)
         self._moves = result.annotations
         self._insert_offsets = result.inserted_offsets
         self._reuse_offsets = result.reused_offsets
@@ -250,7 +260,7 @@ class ReflowSwap(ContentSwap):
                 for move in self._moves if (obj := move.band.pending) is not None
             ]
             if any(self.session.layer.get(old.id) != old for old, _ in self._layer_changes):
-                raise EditRefused("An annotation changed while preparing reflow.")
+                raise pe.EditRefused("An added object changed while preparing reflow.")
             self._annotation_changes = move_annotations(pdf, pos, self._moves)
             for _, new in self._layer_changes:
                 self.session.layer.replace(new)
@@ -279,8 +289,8 @@ class ReflowSwap(ContentSwap):
 
 @locked
 def prepare_flow(data: bytes, run: pe.TextRun, crop: Rect, rotation: int,
-                 pending: tuple[Comment | Ink | Markup, ...] = (), *, reuse_next=True,
-                 protected_successors: frozenset[int] = frozenset()) -> FlowPage:
+                 pending: tuple[Comment | ImageBox | Ink | Markup, ...] = (), *, reuse_next=True,
+                 protected_successors: frozenset[int] = frozenset(), fixed_image: int | None = None) -> FlowPage:
     if (rotation or abs(run.rotation) > .1 or run.skewed or run.render_mode != 0
             or run.opacity < .99 or min(run.matrix_scale) <= 0):
         raise pe.EditRefused("Reflow requires upright horizontal text with a solid fill.")
@@ -312,12 +322,20 @@ def prepare_flow(data: bytes, run: pe.TextRun, crop: Rect, rotation: int,
     lines = run.lines or (run,)
     leading = median([a.baseline[1] - b.baseline[1] for a, b in zip(lines, lines[1:])]) if run.lines else size * 1.2
     original = {index for index, _, _ in run.targets}
+    following_text = {
+        index for line in content.runs
+        if abs(line.rotation) <= .1 and not line.skewed
+        and lines[-1].baseline[1] - line.baseline[1] >= .65 * min(size, line.font_size)
+        and line.bbox[3] < top
+        for index, _, _ in line.targets
+    }
     if any(band.bbox[1] < top and band.bbox[3] > bottom and not any(band == a for a, _ in anchors) for band in bands):
         raise pe.EditRefused("An annotation overlaps this paragraph.")
     downstream = []
     first_text = min(i.index for i in content.objects if i.kind == "text")
+    right_limit = crop[2] - 1
     for obj in content.objects:
-        if obj.index in original:
+        if obj.index in original or obj.index == fixed_image:
             continue
         l, b, r, t = obj.bbox
         # A frame/background drawn before the text can surround the entire
@@ -326,7 +344,13 @@ def prepare_flow(data: bytes, run: pe.TextRun, crop: Rect, rotation: int,
                 and r >= run.bbox[2] - .5 and b < bottom - size and t > top + size
                 and r - l > .75 * (crop[2] - crop[0]) and t - b > .75 * (crop[3] - crop[1])):
             continue
-        if t <= bottom + .25:
+        if obj.kind == "image" and b < top - .25 and t > bottom + .25:
+            if r <= x - 2:
+                continue
+            if l >= run.bbox[2] + 2:
+                right_limit = min(right_limit, l - 2)
+                continue
+        if t <= bottom + .25 or obj.index in following_text:
             if obj.kind not in ("text", "path", "image", "form"):
                 raise pe.EditRefused("This page contains an unsupported object below the paragraph.")
             downstream.append(obj)
@@ -335,7 +359,7 @@ def prepare_flow(data: bytes, run: pe.TextRun, crop: Rect, rotation: int,
 
     inferred_margin = max(12.0, x - crop[0])
     right = max(run.bbox[2] + 2, crop[2] - inferred_margin)
-    right = min(right, crop[2] - 1)
+    right = min(right, right_limit)
     if right - x < size:
         raise pe.EditRefused("There is no usable text width on this page.")
     style = replace(default_style(run), size=size, color=run.color,

@@ -111,18 +111,22 @@ def _open_page(doc: pdfium.PdfDocument, page_index: int):
 
 
 @locked
-def inspect_page(doc: pdfium.PdfDocument, page_index: int) -> PageContent:
+def inspect_page(doc: pdfium.PdfDocument, page_index: int, *, source_pdf: pikepdf.Pdf | None = None) -> PageContent:
     """List top-level page objects and text runs. `doc` may be an already-open renderer document."""
     with _open_page(doc, page_index) as (_page, tp, objs):
         content = _inspect(objs, page_index, tp)
     # PDFium has no public character-spacing getter. Read PDF text-state operators and
     # use them only when their show-text sequence maps unambiguously to inspected runs.
-    out = io.BytesIO()
-    doc.save(out)
+    if source_pdf is None:
+        out = io.BytesIO()
+        doc.save(out)
+        source = pikepdf.open(io.BytesIO(out.getvalue()))
+    else:
+        source = contextlib.nullcontext(source_pdf)
     states = []
     char_space,hscale = 0.0,100.0
     stack = []
-    with pikepdf.open(io.BytesIO(out.getvalue())) as pdf:
+    with source as pdf:
         for operands,operator in pikepdf.parse_content_stream(pdf.pages[page_index]):
             op = str(operator)
             if op == "q": stack.append((char_space,hscale))
@@ -349,7 +353,7 @@ def remove_text_sources(data: bytes, page_index: int, content: PageContent, targ
 
 @locked
 def reflow_objects(data: bytes, page_index: int, content: PageContent, targets,
-                   downstream: tuple[PageObjectInfo, ...], delta: float, *, drop=()) -> bytes:
+                   downstream: tuple[PageObjectInfo, ...], delta: float, *, drop=(), dx=0.0) -> bytes:
     """Delete the selected glyphs and translate the content below as PDF objects."""
     indexes = {index for index, _, _ in targets} | set(drop)
     moved = {info.index for info in downstream}
@@ -368,7 +372,8 @@ def reflow_objects(data: bytes, page_index: int, content: PageContent, targets,
                 text = obj.extract().strip() if info.kind == "text" else None
                 l, b, r, t = info.bbox
                 if info.index in moved:
-                    pdfium_c.FPDFPageObj_Transform(obj.raw, 1, 0, 0, 1, 0, delta)
+                    pdfium_c.FPDFPageObj_Transform(obj.raw, 1, 0, 0, 1, dx, delta)
+                    l, r = l + dx, r + dx
                     b, t = b + delta, t + delta
                 expected.append((info.kind, (l, b, r, t), text))
             for obj in selected:
@@ -442,6 +447,59 @@ def set_image_rect(pdf_bytes: bytes, page_index: int, index: int, rect: Rect, ro
     finally:
         chk.close()
     return out
+
+
+@locked
+def reorder_image(data: bytes, page_index: int, index: int, *, behind_text: bool) -> bytes:
+    # PDFium generates each original stream independently. Combine the streams
+    # first so inserting at an index also changes the actual PDF paint order.
+    with pikepdf.open(io.BytesIO(data)) as pdf:
+        pdf.pages[page_index].contents_coalesce()
+        buffer = io.BytesIO()
+        pdf.save(buffer)
+    data = buffer.getvalue()
+    with pdfium.PdfDocument(data) as doc:
+        before = inspect_page(doc, page_index).objects
+        if not 0 <= index < len(before) or before[index].kind != "image":
+            raise EditRefused("Select the image again. Its page has changed.")
+        remaining = [obj for obj in before if obj.index != index]
+        target = next((i for i, obj in enumerate(remaining) if obj.kind == "text"),
+                      len(remaining)) if behind_text else len(remaining)
+        if target == index:
+            return data
+        with _open_page(doc, page_index) as (page, _, objects):
+            image = objects[index]
+            page.remove_obj(image)
+            if not pdfium_c.FPDFPage_InsertObjectAtIndex(page, image, target):
+                raise EditRefused("Could not change the image stacking order.")
+            image._detach_finalizer()
+            image.page = page
+            output = _save_bytes(doc, page)
+    remaining.insert(target, before[index])
+    with pdfium.PdfDocument(output) as doc:
+        after = inspect_page(doc, page_index).objects
+    if len(after) != len(remaining) or any(
+            a.kind != b.kind or any(abs(x - y) > .1 for x, y in zip(a.bbox, b.bbox))
+            for a, b in zip(after, remaining)):
+        raise EditRefused("Could not verify the new image stacking order.")
+    return output
+
+
+@locked
+def image_alpha(data: bytes, page_index: int, index: int):
+    """Inspect the displayed image's opacity without altering the page or its image."""
+    with pdfium.PdfDocument(data) as doc:
+        with _open_page(doc, page_index) as (_page, _, objects):
+            try:
+                bitmap = objects[index].get_bitmap(render=True, scale_to_original=False)
+            except pdfium.PdfiumError as error:
+                raise EditRefused("Could not read the image contour. Use Square wrapping for this image.") from error
+            try:
+                alpha = bitmap.to_pil().convert("RGBA").getchannel("A")
+                alpha.thumbnail((512, 512))
+                return alpha.point(lambda value: 255 if value >= 24 else 0)
+            finally:
+                bitmap.close()
 
 
 # ---------------------------------------------------------------- grafting

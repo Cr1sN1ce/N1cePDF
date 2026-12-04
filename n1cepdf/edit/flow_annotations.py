@@ -6,7 +6,7 @@ from dataclasses import dataclass
 import pikepdf
 
 from .geometry import Rect, normalize_rect
-from .objects import Comment, Ink, Markup
+from .objects import EditObject
 from .pdfium_edit import EditRefused
 
 _MOVABLE = {
@@ -24,7 +24,7 @@ class AnnotationBand:
     bbox: Rect
     links: tuple[Rect, ...]
     movable: bool
-    pending: Comment | Ink | Markup | None = None
+    pending: EditObject | None = None
 
 
 @dataclass(frozen=True)

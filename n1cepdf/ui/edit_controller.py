@@ -10,9 +10,9 @@ import io
 import logging
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
-from PySide6.QtCore import QBuffer, QIODevice, QObject, Qt, Signal
+from PySide6.QtCore import QBuffer, QIODevice, QObject, QPointF, Qt, Signal
 from PySide6.QtGui import QGuiApplication
-from PySide6.QtWidgets import QFileDialog, QInputDialog, QMessageBox
+from PySide6.QtWidgets import QFileDialog, QInputDialog, QMenu, QMessageBox
 from PIL import Image
 from ..edit import pdfium_edit as pe
 from ..edit.geometry import Rect, point_in_rect
@@ -20,7 +20,7 @@ from ..edit.objects import (Comment, EditObject, ImageBox, Ink, Markup, Shape, T
                             with_rect)
 from ..edit.preview import display_bounds
 from ..edit.session import EditPlan, EditRefused
-from ..edit.writer import fit_text_box
+from ..edit.writer import MAX_IMAGE_PIXELS, fit_text_box
 from .edit_overlay import EditOverlay
 from .edit_tools import MARKUP_TOOLS, TOOL_BY_ID
 from .properties_panel import PropertiesPanel, ToolOptions
@@ -128,6 +128,10 @@ class EditController(QObject):
         if tool_id not in TOOL_BY_ID:
             raise ValueError(f"unknown tool {tool_id}")
         if self.flow is not None and tool_id != self.tool:
+            if tool_id == "add_image":
+                self.tool_changed.emit(self.tool)
+                self.flow.apply(lambda: self.set_tool(tool_id))
+                return
             self._say("Apply or cancel the active paragraph before changing tools.")
             self.tool_changed.emit(self.tool)
             return
@@ -136,6 +140,8 @@ class EditController(QObject):
             self.deselect()
             self.view.clear_selection()
         self.tool = tool_id
+        if tool_id == "flow_text":
+            self.tab.prepare_document_text()
         t = TOOL_BY_ID[tool_id]
         if tool_id == "browse" or tool_id in MARKUP_TOOLS:
             self.view.viewport().unsetCursor()
@@ -548,11 +554,11 @@ class EditController(QObject):
         self._place_image(page, px, py, data, wpx, hpx)
 
     def _place_image(self, page: int, px: float, py: float, data: bytes, wpx: int, hpx: int) -> None:
-        w, h = wpx * 0.75, hpx * 0.75                      # 96 dpi
-        crop = self.tab.doc.page_crop_box(page)
-        limit = 0.6 * (crop[2] - crop[0])
-        if w > limit:
-            h, w = h * limit / w, limit
+        left, bottom, right, top = self.tab.doc.page_crop_box(page)
+        scale = min(.75, .6 * (right - left) / wpx, .9 * (top - bottom) / hpx)
+        w, h = wpx * scale, hpx * scale
+        px = max(left, min(px, right - w))
+        py = min(top, max(py, bottom + h))
         box = ImageBox(self.tab.doc.page_key(page), px, py - h, px + w, py, data)
         self.session.add_object(box, "Add image")
         self.select(box)
@@ -622,19 +628,81 @@ class EditController(QObject):
         return True
 
     def _press_flow_text(self, page, x, y, tr, px, py, e) -> None:
-        if self._preparing_flow or self._planning or self.tab.busy:
+        self._open_flow(page, px, py, bool(e.modifiers() & Qt.KeyboardModifier.ShiftModifier))
+
+    def _apply_flow_then(self, callback) -> None:
+        if self.flow is None:
+            callback()
+            return
+
+        def after_apply():
+            if not self.tab.reloading:
+                callback()
+                return
+
+            def resume():
+                if not self.tab.reloading:
+                    self.tab.state_changed.disconnect(resume)
+                    callback()
+
+            self.tab.state_changed.connect(resume)
+
+        self.flow.apply(after_apply)
+
+    def open_document_block(self, page: int, block: pe.TextRun | TextBox) -> None:
+        if self.flow is not None:
+            key = self.tab.doc.page_key(page)
+
+            def resume():
+                index = self.tab.doc.index_of_key(key)
+                if index is None:
+                    return
+                if isinstance(block, TextBox):
+                    current = self.session.layer.get(block.id)
+                    if current is not None:
+                        self.open_document_block(index, current)
+                    return
+
+                def pick(content):
+                    matches = [candidate for candidate in content.blocks if candidate.text == block.text]
+                    if len(matches) == 1:
+                        self.open_document_block(index, matches[0])
+                    elif block in matches:
+                        self.open_document_block(index, block)
+                    else:
+                        self._say("Select the block again from the refreshed document text.")
+
+                self._with_page_content(index, pick)
+
+            self._apply_flow_then(resume)
+            return
+        self.set_tool("flow_text")
+        if self.tool != "flow_text":
+            return
+        self.view.go_to_page(page)
+        left, bottom, right, top = bbox(block) if isinstance(block, TextBox) else block.bbox
+        x, y = (left + right) / 2, (bottom + top) / 2
+        self.view.centerOn(self.view.page_item(page).mapToScene(QPointF(*self._tr(page).to_px(x, y))))
+        if isinstance(block, TextBox):
+            self.select(block)
+            self.panel.show()
+            self.panel.focus_text_editor()
+        else:
+            self._open_flow(page, *block.baseline, preferred_run=block)
+
+    def _open_flow(self, page, px, py, line_only=False, preferred_run=None) -> None:
+        if self._preparing_flow or self._planning or self.tab.busy or self.tab.reloading:
             return
         key = self.tab.doc.page_key(page)
-        hit = self._hit_layer(key, px, py, (TextBox,))
+        hit = self._hit_layer(key, px, py, (TextBox,)) if preferred_run is None else None
         if hit is not None:
             self.select(hit)
             if self.panel is not None:
                 self.panel.focus_text_editor()
             return
-        line_only = bool(e.modifiers() & Qt.KeyboardModifier.ShiftModifier)
         pending = tuple(self.session.layer.on_page(key))
-        if any(not isinstance(obj, (Comment, Ink, Markup)) for obj in pending):
-            self._say("Pages with pending text, image or shape overlays use the existing Edit Text tool.")
+        if any(not isinstance(obj, (Comment, ImageBox, Ink, Markup)) for obj in pending):
+            self._say("Save pending text and shapes before reflowing this page.")
             return
         revision = self.tab.doc.revision
         self._preparing_flow = True
@@ -648,11 +716,13 @@ class EditController(QObject):
                 self._preparing_flow = False
                 return
             lines = [r for r in content.runs if point_in_rect(px, py, r.bbox, 3.0)]
-            if not lines:
+            if not lines and preferred_run is None:
                 fail(EditRefused("Click an editable paragraph to start reflow."))
                 return
-            line = min(lines, key=lambda r: abs(py - (r.bbox[1] + r.bbox[3]) / 2))
-            run = line if line_only else next((block for block in content.blocks if line in block.lines), line)
+            run = preferred_run
+            if run is None:
+                line = min(lines, key=lambda r: abs(py - (r.bbox[1] + r.bbox[3]) / 2))
+                run = line if line_only else next((block for block in content.blocks if line in block.lines), line)
 
             def work(_cancel):
                 from ..edit.flow_text import prepare_flow
@@ -692,6 +762,79 @@ class EditController(QObject):
                 return
         self._with_page_content(page, lambda c: self._pick_image(page, c, px, py))
 
+    def image_context_menu(self, point, global_point) -> bool:
+        if self.tab.reloading or self._planning:
+            return False
+        page, x, y, inside = self.view.locate(point)
+        if not inside:
+            return False
+        px, py = self._tr(page).to_pdf(x, y)
+        key = self.tab.doc.page_key(page)
+        overlay = self._hit_layer(key, px, py, (ImageBox,))
+        revision = self.tab.doc.revision
+
+        def show(image):
+            if self.tab.doc.revision != revision or self.tab.reloading:
+                return
+            from ..edit.flow_image import IMAGE_LAYOUTS, plan_image_layout
+            menu = QMenu(self.view)
+            move = menu.addAction("Move or resize")
+
+            def with_current_image(action):
+                def resolve():
+                    if isinstance(image, ImageBox):
+                        current = self.session.layer.get(image.id)
+                        if current is not None:
+                            index = self.tab.doc.index_of_key(current.page_key)
+                            if index is not None:
+                                action(index, current.page_key, current)
+                                return
+                    else:
+                        index = self.tab.doc.index_of_key(key)
+                        if index is not None:
+                            def find(content):
+                                matches = [obj for obj in content.objects
+                                           if obj.kind == "image" and obj.bbox == image.bbox]
+                                if len(matches) == 1:
+                                    action(index, key, matches[0])
+                                elif image in matches:
+                                    action(index, key, image)
+                                else:
+                                    self._say("The image moved. Right-click it again at its new position.")
+                            self._with_page_content(index, find)
+                            return
+                    self._say("Select the image again.")
+
+                self._apply_flow_then(resolve)
+
+            def select_image(index, _key, current):
+                self.set_tool("edit_images")
+                if isinstance(current, ImageBox):
+                    self.select(current)
+                else:
+                    self._select_existing_image(index, current)
+
+            move.triggered.connect(lambda: with_current_image(select_image))
+            menu.addSeparator()
+            for mode, label in IMAGE_LAYOUTS:
+                action = menu.addAction(label)
+                action.triggered.connect(lambda _checked=False, mode=mode: with_current_image(
+                    lambda index, page_key, current: self._run_plan(
+                        lambda: plan_image_layout(self.session, index, page_key, current, mode))))
+            menu.aboutToHide.connect(menu.deleteLater)
+            menu.popup(global_point)
+
+        if overlay is not None:
+            show(overlay)
+        else:
+            def pick(content):
+                image = next((obj for obj in reversed(content.objects)
+                              if obj.kind == "image" and point_in_rect(px, py, obj.bbox, 1)), None)
+                if image is not None:
+                    show(image)
+            self._with_page_content(page, pick)
+        return True
+
     def _pick_image(self, page: int, content: pe.PageContent, px: float, py: float) -> None:
         cands = [o for o in content.objects if o.kind == "image" and point_in_rect(px, py, o.bbox, 1.0)]
         if not cands:
@@ -699,6 +842,9 @@ class EditController(QObject):
             self._say("No editable image here.")
             return
         info = min(cands, key=lambda o: (o.bbox[2] - o.bbox[0]) * (o.bbox[3] - o.bbox[1]))
+        self._select_existing_image(page, info)
+
+    def _select_existing_image(self, page: int, info: pe.PageObjectInfo) -> None:
         self.selected_id = None
         self.existing = ExistingSel("image", page, self.tab.doc.page_key(page), info.bbox, info=info)
         self.overlay.set_selection(page, info.bbox, resizable=True, dashed=True)
@@ -910,6 +1056,28 @@ class EditController(QObject):
         return True
 
     def paste(self) -> bool:
+        img = QGuiApplication.clipboard().image()
+        if not img.isNull():
+            buf = QBuffer()
+            buf.open(QIODevice.OpenModeFlag.WriteOnly)
+            if img.width() * img.height() > MAX_IMAGE_PIXELS or not img.save(buf, "PNG"):
+                self._say("Could not paste the clipboard image.")
+                return False
+            data, width, height = bytes(buf.data()), img.width(), img.height()
+            if len(data) > MAX_IMAGE_BYTES:
+                self._say("Images larger than 50 MiB are not supported.")
+                return False
+            if self.flow is not None:
+                page = self.flow.page
+                draft = self.flow.draft
+                x, y = draft.run.baseline[0], draft.run.bbox[1] - draft.leading
+                return self.flow.apply(lambda: self._place_image(page, x, y, data, width, height))
+            page = self.view.current_page
+            crop = self.tab.doc.page_crop_box(page)
+            self._place_image(page, crop[0] + 72, crop[3] - 72, data, width, height)
+            return True
+        if self.flow is not None:
+            return False
         page = self.view.current_page
         key = self.tab.doc.page_key(page)
         if self._clip is not None:
@@ -919,12 +1087,4 @@ class EditController(QObject):
             self.session.add_object(o, f"Paste {o.kind}")
             self.select(o)
             return True
-        img = QGuiApplication.clipboard().image()
-        if img.isNull():
-            return False
-        buf = QBuffer()
-        buf.open(QIODevice.OpenModeFlag.WriteOnly)
-        img.save(buf, "PNG")
-        crop = self.tab.doc.page_crop_box(page)
-        self._place_image(page, crop[0] + 72.0, crop[3] - 72.0, bytes(buf.data()), img.width(), img.height())
-        return True
+        return False

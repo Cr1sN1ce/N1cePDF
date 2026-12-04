@@ -230,35 +230,47 @@ def append_replacement_text(data: bytes, page_index: int, lines, face, style, op
     c.showPage()
     c.save()
     with pikepdf.open(io.BytesIO(data)) as pdf, pikepdf.open(io.BytesIO(buf.getvalue())) as overlay:
-        page = pdf.pages[page_index]
-        source = overlay.pages[0]
-        resources = pikepdf.Dictionary(page.Resources)
-        names = {}
-        for category in ("/Font", "/ExtGState"):
-            local = pikepdf.Dictionary(resources.get(category, pikepdf.Dictionary()))
-            for name, resource in source.Resources.get(category, {}).items():
-                n = 0
-                while (new_name := f"/N1ceText{n}") in local:
-                    n += 1
-                names[category, name] = pikepdf.Name(new_name)
-                if not resource.is_indirect:
-                    resource = overlay.make_indirect(resource)
-                local[new_name] = pdf.copy_foreign(resource)
-            if local:
-                resources[category] = local
-        ops = []
-        for operands, operator in pikepdf.parse_content_stream(source):
-            category = {"Tf": "/Font", "gs": "/ExtGState"}.get(str(operator))
-            args = list(operands)
-            if category:
-                args[0] = names[category, str(args[0])]
-            ops.append((args, operator))
-        page.obj.Resources = resources
-        page.contents_add(b"q\n", prepend=True)
-        page.contents_add(b"\nQ\nq\n" + pikepdf.unparse_content_stream(ops) + b"\nQ\n")
+        _append_content(pdf, pdf.pages[page_index], overlay)
         out = io.BytesIO()
         pdf.save(out)
         return out.getvalue()
+
+
+def _append_content(pdf: pikepdf.Pdf, page: pikepdf.Page, overlay: pikepdf.Pdf) -> None:
+    """Insert ReportLab drawing operators with collision-free page-local resources."""
+    source = overlay.pages[0]
+    resources = pikepdf.Dictionary(page.Resources)
+    names = {}
+    categories = {"Tf": "/Font", "gs": "/ExtGState", "Do": "/XObject"}
+    for category in categories.values():
+        local = pikepdf.Dictionary(resources.get(category, pikepdf.Dictionary()))
+        for name, resource in source.Resources.get(category, {}).items():
+            n = 0
+            while (new_name := f"/N1ceText{n}") in local:
+                n += 1
+            names[category, name] = pikepdf.Name(new_name)
+            if not resource.is_indirect:
+                resource = overlay.make_indirect(resource)
+            local[new_name] = pdf.copy_foreign(resource)
+        if local:
+            resources[category] = local
+    ops = []
+    for operands, operator in pikepdf.parse_content_stream(source):
+        category = categories.get(str(operator))
+        args = list(operands)
+        if category:
+            args[0] = names[category, str(args[0])]
+        ops.append((args, operator))
+    page.obj.Resources = resources
+    page.contents_add(b"q\n", prepend=True)
+    page.contents_add(b"\nQ\nq\n" + pikepdf.unparse_content_stream(ops) + b"\nQ\n")
+
+
+def append_image(pdf: pikepdf.Pdf, page_index: int, image: ImageBox, catalog: FontCatalog) -> None:
+    page = pdf.pages[page_index]
+    data, _ = build_overlay_pdf(tuple(map(float, page.mediabox)), [image], catalog)
+    with pikepdf.open(io.BytesIO(data)) as overlay:
+        _append_content(pdf, page, overlay)
 
 
 # ---------------------------------------------------------------- annotations
@@ -366,8 +378,11 @@ def apply_layer(pdf: pikepdf.Pdf, by_page: dict[int, list[EditObject]],
             data, w = build_overlay_pdf(box, content, cat)
             warnings += w
             with pikepdf.open(io.BytesIO(data)) as ov:
-                ov.pages[0].obj.MediaBox = list(box)
-                page.add_overlay(ov.pages[0], pikepdf.Rectangle(*box))
+                if any(isinstance(o, ImageBox) for o in content):
+                    _append_content(pdf, page, ov)
+                else:
+                    ov.pages[0].obj.MediaBox = list(box)
+                    page.add_overlay(ov.pages[0], pikepdf.Rectangle(*box))
         for o in objs:
             if isinstance(o, Markup):
                 _write_markup(pdf, page, o)

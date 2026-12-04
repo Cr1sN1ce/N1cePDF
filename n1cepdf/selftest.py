@@ -657,6 +657,221 @@ def run_form_gui_check(work: Path, rep: Report) -> None:
     rep.run("AcroForm GUI: fill fields, save and reopen, one text-edit button", fill)
 
 
+def run_image_and_line_gui_check(work: Path, rep: Report) -> None:
+    def edit():
+        from PySide6.QtCore import QEvent, QMimeData, QPointF, Qt
+        from PySide6.QtGui import QImage, QKeyEvent, QMouseEvent
+        from PySide6.QtWidgets import QApplication, QFileDialog
+        from reportlab.pdfgen.canvas import Canvas
+        from .edit.objects import ImageBox
+        from .services.recent import RecentFiles
+        from .ui.main_window import MainWindow
+
+        path = work / "tight lines and images.pdf"
+        file_image = work / "insert image.png"
+        png = QImage(64, 32, QImage.Format.Format_RGB32)
+        png.fill(Qt.GlobalColor.red)
+        assert png.save(str(file_image))
+        pdf = Canvas(str(path), pagesize=(360, 480))
+        pdf.setFont("Helvetica", 12)
+        pdf.drawString(35, 400, "Editing glyphs")
+        pdf.drawString(35, 392, "NEXT")
+        pdf.drawString(70, 392, "line")
+        pdf.save()
+
+        app = QApplication.instance() or QApplication(["N1cePDF"])
+        win = MainWindow(recent=RecentFiles(work / "image-recent.json"))
+        win.resize(1000, 760)
+        clipboard = app.clipboard()
+        previous = QMimeData()
+        mime = clipboard.mimeData()
+        if mime is not None:
+            for fmt in mime.formats():
+                previous.setData(fmt, mime.data(fmt))
+        choose_file = QFileDialog.__dict__["getOpenFileName"]
+
+        def wait_for(predicate, message):
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                app.processEvents()
+                if predicate():
+                    return
+                time.sleep(.02)
+            raise AssertionError(message)
+
+        def click_page(x, y, modifiers=Qt.KeyboardModifier.NoModifier):
+            px, py = tab.controller.overlay.transform(0).to_px(x, y)
+            pos = tab.view.mapFromScene(tab.view.page_item(0).mapToScene(QPointF(px, py)))
+            widget = tab.view.viewport()
+            assert widget.rect().contains(pos)
+            button = Qt.MouseButton.LeftButton
+            for kind, buttons in ((QEvent.Type.MouseButtonPress, button),
+                                  (QEvent.Type.MouseButtonRelease, Qt.MouseButton.NoButton)):
+                event = QMouseEvent(kind, QPointF(pos), QPointF(widget.mapToGlobal(pos)),
+                                    button, buttons, modifiers)
+                QApplication.sendEvent(widget, event)
+
+        try:
+            win.show()
+            win.open_path(str(path))
+            wait_for(lambda: win.tabs.count() == 1, "test PDF did not open")
+            tab = win.cur()
+            tab.view.set_zoom(.9)
+            tab.view.go_to_page(0)
+            wait_for(lambda: not tab.view._pix[0].pixmap().isNull(), "test page did not render")
+
+            win.act["tool_flow_text"].trigger()
+            click_page(100, 402, Qt.KeyboardModifier.ShiftModifier)
+            wait_for(lambda: tab.controller.flow is not None, "inline editor did not open")
+            flow = tab.controller.flow
+            assert flow.editor.toPlainText() == "Editing glyphs"
+            before = flow.preview.pixmap().cacheKey()
+            flow.editor.setPlainText("Editing glyphs\nInserted row")
+            wait_for(lambda: not flow.preview.pixmap().isNull() and
+                     flow.preview.pixmap().cacheKey() != before, "reflow preview did not update")
+
+            pasted = QImage(40, 40, QImage.Format.Format_RGB32)
+            pasted.fill(Qt.GlobalColor.blue)
+            clipboard.setImage(pasted)
+            QApplication.sendEvent(flow.editor, QKeyEvent(QEvent.Type.KeyPress,
+                                   Qt.Key.Key_V, Qt.KeyboardModifier.ControlModifier))
+            wait_for(lambda: tab.controller.flow is None and not tab.busy and not tab.reloading
+                     and any(isinstance(o, ImageBox) for o in tab.session.layer.all()), "Ctrl+V did not insert an image")
+
+            QFileDialog.getOpenFileName = staticmethod(lambda *args, **kwargs: (str(file_image), "Images"))
+            win.act["tool_add_image"].trigger()
+            click_page(170, 300)
+            assert sum(isinstance(o, ImageBox) for o in tab.session.layer.all()) == 2
+
+            tab.overwrite_confirmed = True
+            win.act["save"].trigger()
+            wait_for(lambda: not tab.doc.modified and not tab.busy and not tab.reloading,
+                     "PDF with both images and shifted text did not save")
+            assert win.close_tab(win.tabs.indexOf(tab))
+            win.open_path(str(path))
+            wait_for(lambda: win.tabs.count() == 1, "saved PDF did not reopen")
+            tab = win.cur()
+            content = tab.session.inspect_page(0)
+            inserted = next(r for r in content.runs if r.text.strip() == "Inserted row")
+            following = next(r for r in content.runs if r.text.strip() == "NEXT line")
+            assert following.baseline[1] < 392 and following.bbox[3] < inserted.bbox[1]
+            images = [o for o in content.objects if o.kind == "image"]
+            assert sorted(round(o.bbox[2] - o.bbox[0]) for o in images) == [30, 48]
+            return "File and Ctrl+V images remained editable; following line shifted intact; saved PDF reopened"
+        finally:
+            QFileDialog.getOpenFileName = choose_file
+            if previous.formats():
+                clipboard.setMimeData(previous)
+            else:
+                clipboard.clear()
+            win.force_close_all()
+            win.runner.shutdown()
+            win.close()
+
+    rep.run("Image insertion and tight-line reflow GUI: preview, save and reopen", edit)
+
+
+def run_document_text_and_wrap_gui_check(work: Path, rep: Report) -> None:
+    def edit():
+        from PIL import Image, ImageDraw
+        from PySide6.QtCore import QPointF
+        from PySide6.QtGui import QContextMenuEvent
+        from PySide6.QtWidgets import QApplication, QMenu
+        from reportlab.lib.utils import ImageReader
+        from reportlab.pdfgen.canvas import Canvas
+        from .services.recent import RecentFiles
+        from .ui.main_window import MainWindow
+
+        path = work / "all pages and image wrap.pdf"
+        words = "One two three four five six seven eight nine ten eleven twelve."
+        image = Image.new("RGBA", (120, 60))
+        paint = ImageDraw.Draw(image)
+        paint.rectangle((18, 0, 29, 59), fill="red")
+        paint.rectangle((82, 0, 93, 59), fill="red")
+        pdf = Canvas(str(path), pagesize=(360, 480))
+        pdf.setFont("Helvetica", 12)
+        pdf.drawString(35, 400, words)
+        pdf.drawImage(ImageReader(image), 35, 345, 240, 65, mask="auto")
+        pdf.showPage()
+        pdf.drawString(35, 400, "Unique text on page two")
+        pdf.showPage()
+        pdf.drawString(35, 400, "Unique text on page three")
+        pdf.save()
+
+        app = QApplication.instance() or QApplication(["N1cePDF"])
+        win = MainWindow(recent=RecentFiles(work / "document-text-recent.json"))
+        win.resize(1000, 760)
+
+        def wait_for(predicate, message):
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                app.processEvents()
+                if predicate():
+                    return
+                time.sleep(.02)
+            raise AssertionError(message)
+
+        try:
+            win.show()
+            win.open_path(str(path))
+            wait_for(lambda: win.tabs.count() == 1, "three-page PDF did not open")
+            tab = win.cur()
+            tab.view.set_zoom(.75)
+            win.act["document_text"].trigger()
+            tree = tab.sidebar.document_text
+            wait_for(lambda: tree.topLevelItemCount() == 3, "text index did not read all three pages")
+            assert [tree.topLevelItem(page).child(0).text(0) for page in range(3)] == [
+                words, "Unique text on page two", "Unique text on page three",
+            ]
+            tree.itemActivated.emit(tree.topLevelItem(2).child(0), 0)
+            wait_for(lambda: tab.controller.flow is not None and tab.controller.flow.page == 2,
+                     "third-page editor did not open from the text index")
+            tab.controller.flow.editor.setPlainText("Changed text on page three")
+            tree.itemActivated.emit(tree.topLevelItem(1).child(0), 0)
+            wait_for(lambda: tab.controller.flow is not None and tab.controller.flow.page == 1,
+                     "switching between indexed pages did not apply the pending edit")
+            tab.controller.cancel_flow()
+
+            tab.view.go_to_page(0)
+            wait_for(lambda: not tab.view._pix[0].pixmap().isNull(), "image page did not render")
+            px, py = tab.controller.overlay.transform(0).to_px(85, 375)
+            position = tab.view.mapFromScene(tab.view.page_item(0).mapToScene(QPointF(px, py)))
+            viewport = tab.view.viewport()
+            assert viewport.rect().contains(position)
+            event = QContextMenuEvent(QContextMenuEvent.Reason.Mouse, position, viewport.mapToGlobal(position))
+            QApplication.sendEvent(viewport, event)
+            wait_for(lambda: isinstance(QApplication.activePopupWidget(), QMenu), "image context menu did not open")
+            menu = QApplication.activePopupWidget()
+            before = tab.doc.revision
+            next(action for action in menu.actions() if action.text() == "Through").trigger()
+            menu.close()
+            wait_for(lambda: tab.doc.revision > before and not tab.reloading, "Through wrapping was not applied")
+
+            tab.overwrite_confirmed = True
+            win.act["save"].trigger()
+            wait_for(lambda: not tab.doc.modified and not tab.busy and not tab.reloading, "wrapped PDF did not save")
+            assert win.close_tab(win.tabs.indexOf(tab))
+            win.open_path(str(path))
+            wait_for(lambda: win.tabs.count() == 1, "saved PDF did not reopen")
+            tab = win.cur()
+            assert tab.doc.page_count == 3
+            content = tab.session.inspect_page(0)
+            assert sum(obj.kind == "image" for obj in content.objects) == 1
+            rows = sorted(content.runs, key=lambda row: (-row.baseline[1], row.baseline[0]))
+            assert " ".join(" ".join(row.text.split()) for row in rows) == words
+            first = [row for row in rows if abs(row.baseline[1] - 400) < .01]
+            assert len(first) >= 2 and any(95 < row.baseline[0] < 120 for row in first)
+            assert tab.session.inspect_page(1).runs[0].text.strip() == "Unique text on page two"
+            assert tab.session.inspect_page(2).runs[0].text.strip() == "Changed text on page three"
+            return "Indexed all three pages; applied Through from the image menu; reopened with wrapping and edits intact"
+        finally:
+            win.force_close_all()
+            win.runner.shutdown()
+            win.close()
+
+    rep.run("Document text and image menu: all pages, Through wrapping, save and reopen", edit)
+
+
 def run_ocr_check(rep: Report) -> None:
     def ocr():
         import threading
@@ -703,6 +918,10 @@ def main(argv: list[str]) -> int:
             run_advanced_reflow_check(work, rep)
         if rep.ok and with_gui:
             run_form_gui_check(work, rep)
+        if rep.ok and with_gui:
+            run_image_and_line_gui_check(work, rep)
+        if rep.ok and with_gui:
+            run_document_text_and_wrap_gui_check(work, rep)
     finally:
         data = json.dumps(rep.as_dict(), indent=2, ensure_ascii=False)
         target = result_path or (work / "selftest-result.json")

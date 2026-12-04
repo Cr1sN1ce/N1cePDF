@@ -18,6 +18,16 @@ from ..edit.session import EditPlan, EditRefused
 class _ParagraphEdit(QTextEdit):
     accept_requested = Signal()
     cancel_requested = Signal()
+    image_pasted = Signal()
+
+    def canInsertFromMimeData(self, source):
+        return source.hasImage() or super().canInsertFromMimeData(source)
+
+    def insertFromMimeData(self, source):
+        if source.hasImage() and not source.hasText():
+            self.image_pasted.emit()
+        else:
+            super().insertFromMimeData(source)
 
     def event(self, event):
         if event.type() == QEvent.Type.ShortcutOverride:
@@ -79,6 +89,7 @@ class InlineFlow:
         cancel.clicked.connect(controller.cancel_flow)
         self.editor.accept_requested.connect(self.apply)
         self.editor.cancel_requested.connect(controller.cancel_flow)
+        self.editor.image_pasted.connect(controller.paste)
         self.editor.textChanged.connect(self.changed)
 
         self.preview = QGraphicsPixmapItem(self.view.page_item(self.page))
@@ -206,7 +217,7 @@ class InlineFlow:
                 self.preview.setPixmap(QPixmap.fromImage(image))
                 self.preview.setScale(self.view.page_item(page).rect().width() / rendered.width)
                 self._show_continuations(following)
-                if draft.anchors and not self.editor.styleSheet():
+                if not self.editor.styleSheet():
                     self.editor.setStyleSheet("QTextEdit { background: transparent; }")
                     self.editor.viewport().setAutoFillBackground(False)
                 self.owner._say(note or "Reflow preview · Apply with Ctrl+Enter · Cancel with Esc")

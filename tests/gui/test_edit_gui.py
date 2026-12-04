@@ -7,8 +7,8 @@ import pypdfium2 as pdfium
 import pytest
 from PIL import Image
 from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
-from PySide6.QtGui import QKeySequence, QMouseEvent
-from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
+from PySide6.QtGui import QContextMenuEvent, QImage, QKeySequence, QMouseEvent
+from PySide6.QtWidgets import QApplication, QFileDialog, QMenu, QMessageBox
 
 from n1cepdf.edit.objects import Comment, ImageBox, Ink, Markup, Shape, TextBox
 from n1cepdf.ui.edit_tools import MARKUP_TOOLS, TOOLS
@@ -87,6 +87,41 @@ def close_saved_tab(qtbot, window, tab):
 
 def layer_objs(tab):
     return tab.session.layer.all()
+
+
+def test_document_text_indexes_pages_and_opens_another_page_for_editing(qtbot, window, sample3):
+    tab = prep(qtbot, window, sample3)
+    window.act["document_text"].trigger()
+    tree = tab.sidebar.document_text
+    qtbot.waitUntil(lambda: tree.topLevelItemCount() == 3, timeout=T)
+    item = tree.topLevelItem(1).child(0)
+    assert item.data(0, Qt.ItemDataRole.UserRole)
+    tree.itemActivated.emit(item, 0)
+    qtbot.waitUntil(lambda: tab.controller.flow is not None, timeout=T)
+    assert tab.controller.flow.page == 1
+    assert item.text(0) in tab.controller.flow.editor.toPlainText()
+    tab.controller.flow.editor.setPlainText("Changed text on the second page")
+    tree.itemActivated.emit(tree.topLevelItem(2).child(0), 0)
+    qtbot.waitUntil(lambda: tab.controller.flow is not None and tab.controller.flow.page == 2, timeout=T)
+    assert any("Changed text on the second page" in r.text for r in tab.session.inspect_page(1).runs)
+
+
+def test_image_right_click_changes_native_stacking(qtbot, window, sample3):
+    tab = prep(qtbot, window, sample3)
+    tab.session.add_object(ImageBox(tab.doc.page_key(0), 70, 680, 190, 722, png_bytes()))
+    viewport = tab.view.viewport()
+    pos = view_pos(tab, 0, 90, 700)
+    event = QContextMenuEvent(QContextMenuEvent.Reason.Mouse, pos, viewport.mapToGlobal(pos))
+    QApplication.sendEvent(viewport, event)
+    qtbot.waitUntil(lambda: isinstance(QApplication.activePopupWidget(), QMenu), timeout=T)
+    menu = QApplication.activePopupWidget()
+    menu.actions()[-1].trigger()
+    menu.hide()
+    qtbot.waitUntil(lambda: not layer_objs(tab), timeout=T)
+    quiet(qtbot, tab)
+    content = tab.session.inspect_page(0)
+    first = next(obj for obj in content.objects if obj.kind in ("image", "text"))
+    assert first.kind == "image"
 
 
 # ------------------------------------------------------------------ 2A: toolbar, tools, shortcuts
@@ -438,9 +473,13 @@ def test_all_object_types_save_and_reopen_without_rasterizing(qtbot, window, sam
     assert "Persisted Ünï text" in saved and "alpha page" in saved
     with pikepdf.open(out) as pdf:
         assert len(pdf.pages[0].Annots) == 3
-        for page in pdf.pages:
-            for xo in (page.get("/Resources", {}).get("/XObject", {}) or {}).values():
-                assert str(xo.get("/Subtype")) != "/Image"
+        # The inserted image is a page object. A rasterized page would add a
+        # second image or replace it with an image of different dimensions.
+        images = [(i, int(xo.Width), int(xo.Height))
+                  for i, page in enumerate(pdf.pages)
+                  for xo in page.Resources.get("/XObject", {}).values()
+                  if str(xo.get("/Subtype")) == "/Image"]
+        assert images == [(0, 30, 30)]
 
 
 def test_opening_an_already_open_file_focuses_the_existing_tab(qtbot, window, sample3, tmp_path, monkeypatch):
@@ -511,6 +550,42 @@ def test_edit_is_ignored_while_view_is_reloading(qtbot, window, sample3):
     send(tab, "press", view_pos(tab, 0, 100, 300))
     assert tab.controller._drag is None
     tab._reloading = False
+
+
+@pytest.mark.parametrize("source", ["clipboard", "file"])
+def test_insert_image_during_inline_edit_and_save(qtbot, window, tmp_path, monkeypatch, source):
+    from tests.unit.test_flow_text import flow_fixture
+
+    tab = prep(qtbot, window, flow_fixture(tmp_path / "paste.pdf"))
+    tool(window, "flow_text")
+    qtbot.mouseClick(tab.view.viewport(), LEFT, pos=view_pos(tab, 0, 50, 405))
+    qtbot.waitUntil(lambda: tab.controller.flow is not None, timeout=T)
+    flow = tab.controller.flow
+    flow.editor.setPlainText("Edited paragraph")
+    clipboard = QApplication.clipboard()
+    try:
+        if source == "clipboard":
+            image = QImage(25, 15, QImage.Format.Format_RGB32)
+            image.fill(Qt.GlobalColor.blue)
+            clipboard.setImage(image)
+            qtbot.keyClick(flow.editor, Qt.Key.Key_V, Qt.KeyboardModifier.ControlModifier)
+        else:
+            monkeypatch.setattr(tab.controller, "_ask_image_path", lambda: _png_file(tmp_path))
+            tool(window, "add_image")
+            qtbot.waitUntil(lambda: tab.controller.tool == "add_image", timeout=T)
+            quiet(qtbot, tab)
+            qtbot.mouseClick(tab.view.viewport(), LEFT, pos=view_pos(tab, 0, 180, 300))
+        qtbot.waitUntil(lambda: any(isinstance(o, ImageBox) for o in layer_objs(tab)), timeout=T)
+        quiet(qtbot, tab)
+        output = tmp_path / "pasted-image.pdf"
+        save_as(qtbot, window, tab, output, monkeypatch)
+        assert "Edited paragraph" in text_of_file(output)
+        close_saved_tab(qtbot, window, tab)
+        reopened = prep(qtbot, window, output)
+        assert sum(o.kind == "image" for o in reopened.session.inspect_page(0).objects) == 2
+    finally:
+        if source == "clipboard":
+            clipboard.clear()
 
 
 def test_flow_text_inline_preview_and_save(qtbot, window, tmp_path, monkeypatch):
