@@ -26,3 +26,17 @@ could not be executed there (no PySide6, no network). Run `pytest` on your machi
 | Packaging, Windows | Not started / untested |
 
 OCR, editable scan overlays and pending OCR search are implemented in v1.1.0; see README.md.
+
+## Document Editing 1.2.0
+
+| Feature | Scope |
+| --- | --- |
+| Continuous editing | Supported text-only PDFs, rich formatting and searchable PDF copy |
+| Text diagnostics | PDFium inventory reports unmapped regions. Reliably mapped single-show Form occurrences can be edited independently. |
+| Mixed-page OCR | Opt-in image and form region recognition on pages with native text |
+| Image import | PNG, JPEG, WebP, BMP, TIFF and static GIF |
+| Image wrapping | Seven modes in the context menu and Image Format tab. Side wrapping supports adjacent identifiable paragraphs within the page. |
+| Original layout | Confirmed-column reflow and fixed-position edits for selected lines |
+| Ribbon | File, Home, Insert, Layout, Review, View and contextual Image Format tabs |
+| Reconstructed tables | Regular ruled grids, rectangular merged cells and recurring borderless row layouts become editable tables. Ambiguous layouts still require Original Layout. |
+| Image wrapping on move | A saved PDF remembers the wrapping mode. Inline, Top and bottom, Square, Tight and Through can restore verified continuation pages and moved annotations before rewrapping the image. Split links and markup return to their original geometry. |

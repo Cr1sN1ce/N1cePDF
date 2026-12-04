@@ -403,6 +403,17 @@ class EditSession:
         i = self._resolve(key, index)
         rev = self.doc.revision
         data = self.doc.snapshot_bytes()
+        from .image_anchors import find_anchor
+        content = self._content_of(data, i)
+        if not 0 <= info.index < len(content.objects) or content.objects[info.index] != info:
+            raise EditRefused("Select the image again. It has changed.")
+        anchor = find_anchor(self.doc.pdf.pages[i], info, pe.image_fingerprint(data, i, info.index),
+                             sum(obj.kind == "image" for obj in content.objects))
+        if anchor is not None:
+            from .flow_image import IMAGE_LAYOUTS, plan_image_layout
+            if anchor.mode in dict(IMAGE_LAYOUTS):
+                return plan_image_layout(self, i, key, info, anchor.mode,
+                                         rect=rect, rotation=rotation, old_anchor=anchor)
         out = pe.set_image_rect(data, i, info.index, rect, rotation)
         plan = EditPlan("Transform image", "image-transform", key, rev)
         plan.notes.append("The existing image object's placement matrix is changed; image data is untouched.")
@@ -418,7 +429,13 @@ class EditSession:
         warnings = pe.describe_overlaps(pe.overlaps_for(content, info.index))
         out = pe.remove_objects(data, i, [(info.index, "image", "")])
         plan = EditPlan("Delete image", "image-delete", key, rev, warnings=warnings)
-        plan.build = lambda: [C.ContentSwap(self, key, out, "Delete image")]
+        from .image_anchors import UpdateImageAnchor, find_anchor
+        anchor = find_anchor(self.doc.pdf.pages[i], info, pe.image_fingerprint(data, i, info.index),
+                             sum(obj.kind == "image" for obj in content.objects))
+        commands = [C.ContentSwap(self, key, out, "Delete image")]
+        if anchor is not None:
+            commands.append(UpdateImageAnchor(self, key, anchor, None))
+        plan.build = lambda: commands
         return plan
 
     @locked

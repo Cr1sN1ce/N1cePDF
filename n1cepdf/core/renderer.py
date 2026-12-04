@@ -268,6 +268,8 @@ class PageRenderer:
     def document_text_index(self, cancel: threading.Event):
         """Read editable blocks from the whole document without serializing it for every page."""
         from ..edit import pdfium_edit
+        from ..edit.text_inventory import character_inventory, unmapped_regions
+        from ..edit.structured_text import ruled_grid
 
         pages = []
         with pikepdf.open(io.BytesIO(self._pdf_bytes)) as source:
@@ -276,9 +278,15 @@ class PageRenderer:
                     return None
                 with self._lock:
                     self._live()
-                    blocks = pdfium_edit.inspect_page(self._doc, page, source_pdf=source).blocks
-                ordered = sorted(blocks, key=lambda run: (-run.bbox[3], run.bbox[0]))
-                pages.append((ordered, "" if ordered else self.page_text(page).strip()))
+                    content = pdfium_edit.inspect_page(self._doc, page, source_pdf=source)
+                    targets = {index for block in content.blocks for index, _, _ in block.targets}
+                    with pdfium_edit._open_page(self._doc, page) as (pdf_page, text_page, _objects):
+                        missing = unmapped_regions(character_inventory(pdf_page, text_page, targets))
+                    has_graphics = any(obj.kind != "text" for obj in content.objects)
+                    has_annots = bool(source.pages[page].obj.get("/Annots"))
+                ordered = sorted(content.blocks, key=lambda run: (-run.bbox[3], run.bbox[0]))
+                structure = ruled_grid(content.objects) if has_graphics and not has_annots else None
+                pages.append((ordered, missing, structure or has_graphics or has_annots))
         return pages
 
     def selection_rects_px(self, page: int, w: float, h: float, start: int, end: int):

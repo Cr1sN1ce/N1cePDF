@@ -64,6 +64,20 @@ def reuse_successor(pdf: pikepdf.Pdf, inserted: int, crop, annotation_bottoms) -
     if head is not None:
         graft_page(pdf, inserted + 1, head)
         target = pdf.pages[inserted + 1]
+    old = pikepdf.unparse_content_stream(pikepdf.parse_content_stream(target))
+    incoming = import_page_operators(target, prefix, original_instructions)
+    target.obj.Contents = pdf.make_stream(b"q\n" + incoming + b"\nQ\nq\n"
+                                         + f"1 0 0 1 0 {delta:.6f} cm\n".encode()
+                                         + old + b"\nQ\n")
+    if tail is not None:
+        with pikepdf.open(io.BytesIO(tail)) as donor:
+            pdf.pages.insert(inserted + 2, donor.pages[inserted + 1])
+    del pdf.pages[inserted]
+    return True, tail is not None
+
+
+def import_page_operators(target, prefix, original_instructions):
+    """Import operators between two pages in the same PDF with private resource names."""
     resources = pikepdf.Dictionary(target.get("/Resources", pikepdf.Dictionary()))
     aliases = {}
     for category in set(_RESOURCE_OPERATORS.values()):
@@ -84,15 +98,7 @@ def reuse_successor(pdf: pikepdf.Pdf, inserted: int, crop, annotation_bottoms) -
         category = _RESOURCE_OPERATORS.get(str(op))
         operands = [aliases.get((category, str(arg)), arg) if isinstance(arg, pikepdf.Name) else arg for arg in args]
         instructions.append((operands, op))
-    old = pikepdf.unparse_content_stream(pikepdf.parse_content_stream(target))
     incoming = pikepdf.unparse_content_stream(instructions)
     target.obj.Resources = resources
-    target.obj.Contents = pdf.make_stream(b"q\n" + incoming + b"\nQ\nq\n"
-                                         + f"1 0 0 1 0 {delta:.6f} cm\n".encode()
-                                         + old + b"\nQ\n")
-    if tail is not None:
-        with pikepdf.open(io.BytesIO(tail)) as donor:
-            pdf.pages.insert(inserted + 2, donor.pages[inserted + 1])
-    del pdf.pages[inserted]
-    return True, tail is not None
+    return incoming
 

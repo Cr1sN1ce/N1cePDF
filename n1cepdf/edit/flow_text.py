@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import io
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from statistics import median
 
 import pikepdf
@@ -28,6 +28,7 @@ class FlowBuild:
     continuation_count: int = 0
     inserted_offsets: tuple[int, ...] = ()
     reused_offsets: tuple[int, ...] = ()
+    image_recovery: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -85,12 +86,13 @@ class FlowPage:
         return self.build_placements(face, placements, delta, note, preview=preview,
                                      relocate_anchors=value != self.text)
 
-    def build_placements(self, face, placements, delta, note, *, preview=False, relocate_anchors=True):
+    def build_placements(self, face, placements, delta, note, *, preview=False, relocate_anchors=True,
+                         recover_image=False):
         descent = metrics(face)[1] * self.style.size
         if ((placements and placements[-1][2] + descent < self.crop[1])
                 or any(obj.bbox[1] + delta < self.crop[1] - .01 for obj in self.downstream)
                 or any(band.bbox[1] + delta < self.crop[1] for band in self.annotations)):
-            return self.paginate(face, placements, delta, note, descent, preview)
+            return self.paginate(face, placements, delta, note, descent, preview, recover_image=recover_image)
         targets = self.run.targets
         if delta and self.downstream:
             data = pe.reflow_objects(self.data, self.run.page, self.content, targets, self.downstream, delta)
@@ -124,7 +126,7 @@ class FlowPage:
                 by_page.setdefault(self.run.page + offset, []).append(moved(obj, 0, dy))
             apply_layer(pdf, by_page)
 
-    def paginate(self, face, replacement, delta, note, descent, preview):
+    def paginate(self, face, replacement, delta, note, descent, preview, *, recover_image=False):
         page = self.run.page
         floor, ceiling = self.crop[1] + 12, self.crop[3] - 12
         groups = [[]]
@@ -183,6 +185,7 @@ class FlowPage:
                 pe.verify_replacement_text(data, page, text)
             results.append(data)
 
+        recovery = None
         with pikepdf.open(io.BytesIO(results[0])) as pdf:
             for index, data in enumerate(results[1:], start=1):
                 with pikepdf.open(io.BytesIO(data)) as donor:
@@ -194,7 +197,7 @@ class FlowPage:
             count = len(results) - 1
             inserted = list(range(1, count + 1))
             reused = []
-            if count and self.reuse_next:
+            if count and self.reuse_next and not recover_image:
                 from .flow_merge import reuse_successor
                 annotation_bottoms = [(m.rect or m.band.bbox)[1] + m.dy
                                       for m in moves if m.page_offset == count]
@@ -210,10 +213,29 @@ class FlowPage:
                     successor += 1
                     inserted.append(count)
                     annotation_bottoms = []
-            self._apply_preview_annotations(pdf, tuple(moves), preview)
+            if recover_image and not preview:
+                from .image_pagination import annotation_origins, pagination_record
+                from .image_recovery import recovery_step
+                original_annots = annotation_origins(pdf, page, moves)
+                self._apply_preview_annotations(pdf, tuple(moves), preview)
+                flattened = [placement for rows in placements for placement in rows]
+                original_lines = [(line.text, *line.baseline) for line in self.lines]
+                text_record = recovery_step(original_lines, flattened, (), 0)
+                if text_record:
+                    recovery = pagination_record(pdf, page, groups, moves, original_annots)
+                    if recovery is not None:
+                        recovery["wrapped_text"] = {
+                            "before": text_record["before"], "hash": text_record["hash"],
+                            "after": [[offset, *coords] for offset, coords in zip(
+                                (i for i, rows in enumerate(placements) for _row in rows),
+                                text_record["after"], strict=True)],
+                            "style": asdict(self.style), "opacity": self.run.opacity,
+                        }
+            else:
+                self._apply_preview_annotations(pdf, tuple(moves), preview)
             output = io.BytesIO()
             pdf.save(output)
-        return FlowBuild(output.getvalue(), note, tuple(moves), count, tuple(inserted), tuple(reused))
+        return FlowBuild(output.getvalue(), note, tuple(moves), count, tuple(inserted), tuple(reused), recovery)
 
 
 class ReflowSwap(ContentSwap):
@@ -298,9 +320,26 @@ def prepare_flow(data: bytes, run: pe.TextRun, crop: Rect, rotation: int,
         content = pe.inspect_page(doc, run.page)
     if run not in content.blocks and run not in content.runs:
         raise pe.EditRefused("The selected paragraph changed. Select it again.")
+    left, bottom, right, top = run.bbox
+    lane_left, lane_right = crop[0], crop[2]
+    for neighbor in content.blocks:
+        if neighbor == run or neighbor.bbox[1] >= top or neighbor.bbox[3] <= bottom:
+            continue
+        if not any(other != neighbor and abs(other.baseline[0] - neighbor.baseline[0]) < 2
+                   and other.bbox[3] < neighbor.bbox[1] for other in content.blocks):
+            continue
+        # A wide gutter separates columns; a small gap may just be mixed styles.
+        if neighbor.bbox[2] < left - 1.5 * run.font_size:
+            lane_left = max(lane_left, (neighbor.bbox[2] + left) / 2)
+        if neighbor.bbox[0] > right + 1.5 * run.font_size:
+            lane_right = min(lane_right, (neighbor.bbox[0] + right) / 2)
+
+    def in_lane(rect):
+        return rect[0] < lane_right and rect[2] > lane_left
+
     with pikepdf.open(io.BytesIO(data)) as pdf:
         source = pdf.pages[run.page]
-        bands = annotation_bands(pdf, source)
+        bands = tuple(band for band in annotation_bands(pdf, source) if in_lane(band.bbox))
         anchors = []
         for band in bands:
             if band.bbox[1] >= run.bbox[3] or band.bbox[3] <= run.bbox[1]:
@@ -315,7 +354,7 @@ def prepare_flow(data: bytes, run: pe.TextRun, crop: Rect, rotation: int,
                         xs, ys = quads[i:i+8:2], quads[i+1:i+8:2]
                         rects.append((min(xs), min(ys), max(xs), max(ys)))
                     anchors.append((band, tuple(rects) or (band.bbox,)))
-    bands += tuple(AnnotationBand((), bbox(obj), (), True, obj) for obj in pending)
+    bands += tuple(AnnotationBand((), bbox(obj), (), True, obj) for obj in pending if in_lane(bbox(obj)))
     x, _ = run.baseline
     _, bottom, _, top = run.bbox
     size = run.font_size
@@ -333,9 +372,9 @@ def prepare_flow(data: bytes, run: pe.TextRun, crop: Rect, rotation: int,
         raise pe.EditRefused("An annotation overlaps this paragraph.")
     downstream = []
     first_text = min(i.index for i in content.objects if i.kind == "text")
-    right_limit = crop[2] - 1
+    right_limit = lane_right - 1
     for obj in content.objects:
-        if obj.index in original or obj.index == fixed_image:
+        if obj.index in original or obj.index == fixed_image or not in_lane(obj.bbox):
             continue
         l, b, r, t = obj.bbox
         # A frame/background drawn before the text can surround the entire

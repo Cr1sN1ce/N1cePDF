@@ -178,6 +178,30 @@ def test_reflow_wraps_with_annotation_overflow(tmp_path):
 
 
 
+def test_reflow_stays_inside_a_confirmed_column(tmp_path):
+    path = tmp_path / "confirmed columns.pdf"
+    c = canvas.Canvas(str(path), pagesize=(400, 480))
+    for value, x, y in (("Left column", 35, 400), ("Right column", 225, 400),
+                        ("Left continuation", 35, 355), ("Right continuation", 225, 355)):
+        c.drawString(x, y, value)
+    c.save()
+    doc = PdfDocument.open(path)
+    try:
+        session = EditSession(doc)
+        before = session.inspect_page(0)
+        line = next(r for r in before.runs if r.text.strip() == "Left column")
+        draft = prepare_flow(doc.snapshot_bytes(), line, doc.page_crop_box(0), 0)
+        result = draft.build("Changed left column\nAnother line", session.catalog)
+        session.push(ReflowSwap(session, doc.page_key(0), result))
+        after = session.inspect_page(0)
+        for original in (r for r in before.runs if r.text.startswith("Right")):
+            current = next(r for r in after.runs if r.text.strip() == original.text.strip())
+            assert current.bbox == pytest.approx(original.bbox)
+        assert next(r for r in after.runs if r.text.startswith("Left continuation")).baseline[1] < 355
+    finally:
+        doc.close()
+
+
 def test_reflow_protects_neighboring_column(tmp_path):
     path = tmp_path / "columns.pdf"
     c = canvas.Canvas(str(path), pagesize=(360, 480))

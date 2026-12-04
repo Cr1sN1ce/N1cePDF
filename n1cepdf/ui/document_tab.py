@@ -183,7 +183,7 @@ class DocumentTab(QSplitter):
         self._text_revision = self.doc.revision
         keys = self.doc.page_keys()
         tree.clear()
-        for page, (blocks, plain_text) in enumerate(self._text_pages):
+        for page, (blocks, missing, _) in enumerate(self._text_pages):
             parent = QTreeWidgetItem([f"Page {page + 1}"])
             tree.addTopLevelItem(parent)
             overlays = (o for o in self.session.layer.on_page(keys[page]) if isinstance(o, TextBox))
@@ -194,11 +194,15 @@ class DocumentTab(QSplitter):
                     item.setToolTip(0, value)
                     item.setData(0, Qt.ItemDataRole.UserRole, (page, block))
                     parent.addChild(item)
-            if plain_text:
-                item = QTreeWidgetItem([" ".join(plain_text.split())])
-                item.setToolTip(0, plain_text)
+            for region in missing:
+                nested = len(region.sources) == 1 and len(region.sources[0]) > 1
+                label = "Form text" if nested else "Read-only PDF text"
+                item = QTreeWidgetItem([f"{label}: {' '.join(region.text.split())}"])
+                item.setToolTip(0, region.text)
+                if nested:
+                    item.setData(0, Qt.ItemDataRole.UserRole, (page, region))
                 parent.addChild(item)
-            elif not parent.childCount():
+            if not parent.childCount():
                 parent.addChild(QTreeWidgetItem(["No text layer. Use OCR for scanned pages."]))
             parent.setExpanded(page == self.view.current_page)
 
@@ -206,7 +210,11 @@ class DocumentTab(QSplitter):
         entry = item.data(0, Qt.ItemDataRole.UserRole)
         if entry is not None and self._text_revision == self.doc.revision and self._can_edit():
             page, block = entry
-            self.controller.open_document_block(page, block)
+            from ..edit.text_inventory import UnmappedText
+            if isinstance(block, UnmappedText):
+                self.controller.edit_form_region(page, block)
+            else:
+                self.controller.open_document_block(page, block)
 
     def start_ocr(self):
         if self._can_edit():

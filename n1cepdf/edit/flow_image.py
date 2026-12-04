@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import io
+import json
 import math
 from collections import deque
+from dataclasses import replace
 
 import pikepdf
 from reportlab.pdfbase.pdfmetrics import stringWidth
@@ -14,6 +16,9 @@ from .commands import ContentSwap, RemoveObject
 from .flow_annotations import AnnotationBand, AnnotationMove, annotation_bands, move_annotations
 from .flow_text import FlowBuild, ReflowSwap, prepare_flow
 from .fonts import metrics
+from .image_anchors import ImageAnchor, UpdateImageAnchor, find_anchor, pack_recovery
+from .image_recovery import recovery_step, restore_image_text
+from .image_pagination import RestoreImagePagination, annotation_origins, pagination_record, restored_pagination
 from .objects import Comment, ImageBox, Ink, Markup, TextBox, bbox
 from .session import EditPlan
 from .writer import append_image
@@ -33,7 +38,8 @@ _SIDE_WRAP = ("square", "tight", "through")
 
 
 @locked
-def plan_image_layout(session, page, key, image: ImageBox | pe.PageObjectInfo, mode: str) -> EditPlan:
+def plan_image_layout(session, page, key, image: ImageBox | pe.PageObjectInfo, mode: str,
+                      *, rect=None, rotation=0.0, old_anchor=None) -> EditPlan:
     if mode not in dict(IMAGE_LAYOUTS):
         raise ValueError("Unknown image layout.")
     if session.doc.index_of_key(key) != page:
@@ -58,8 +64,37 @@ def plan_image_layout(session, page, key, image: ImageBox | pe.PageObjectInfo, m
         raise pe.EditRefused("Select the image again. It is no longer editable.")
     if not added and content.objects[index] != image:
         raise pe.EditRefused("Select the image again. It has changed.")
+    fingerprint = pe.image_fingerprint(data, page, index)
+    if old_anchor is None and not added:
+        old_anchor = find_anchor(session.doc.pdf.pages[page], image, fingerprint,
+                                 sum(obj.kind == "image" for obj in content.objects))
+    restore_command = None
+    if old_anchor is not None and old_anchor.recovery:
+        try:
+            records = json.loads(old_anchor.recovery)
+            pagination = (records[-1] if isinstance(records, list) and records
+                          and isinstance(records[-1], dict) and records[-1].get("kind") == "pagination" else None)
+            if pagination is not None:
+                data = restored_pagination(session, data, page, pagination)
+                if len(records) > 1:
+                    data = restore_image_text(session, data, page, json.dumps(records[:-1]))
+                restore_command = RestoreImagePagination(session, key, data, pagination)
+            else:
+                data = restore_image_text(session, data, page, old_anchor.recovery)
+        except (ValueError, KeyError, TypeError, IndexError, AttributeError) as error:
+            raise pe.EditRefused("The recorded image layout cannot be read safely.") from error
+        content = session._content_of(data, page)
+        matches = [obj for obj in content.objects if obj.kind == "image" and obj.bbox == image.bbox
+                   and pe.image_fingerprint(data, page, obj.index) == fingerprint]
+        if len(matches) != 1:
+            raise pe.EditRefused("The image cannot be identified after restoring the previous layout.")
+        index = matches[0].index
+    if rect is not None:
+        data = pe.set_image_rect(data, page, index, rect, rotation)
+        content = session._content_of(data, page)
 
     title = dict(IMAGE_LAYOUTS)[mode]
+    recovery = ""
     if mode in ("inline", "block", *_SIDE_WRAP):
         if session.doc.page_rotation(page):
             raise pe.EditRefused("Text clearance requires an upright page.")
@@ -74,33 +109,64 @@ def plan_image_layout(session, page, key, image: ImageBox | pe.PageObjectInfo, m
             if abs(x - obj.bbox[0]) > .1:
                 data = pe.reflow_objects(data, page, content, (), (obj,), 0, dx=x - obj.bbox[0])
                 content = session._content_of(data, page)
+        anchored_box = content.objects[index].bbox
         if mode in _SIDE_WRAP:
             protected = frozenset(i - page for i, page_key in enumerate(session.doc.page_keys())
                                   if i > page and session.layer.on_page(page_key))
-            result = _side_wrap(data, content, index, crop, pending, session.catalog, protected, mode)
+            results = _side_wrap_paragraphs(session, data, page, content, index, crop, pending, protected, mode)
         else:
-            result = _clear_image_band(data, page, content, index, crop, pending)
-        swap = ReflowSwap(session, key, result, title=title)
+            results = [_clear_image_band(data, page, content, index, crop, pending)]
+        if all(result.image_recovery is not None for result in results):
+            recovery = pack_recovery([result.image_recovery for result in results if result.image_recovery])
+        swaps = [ReflowSwap(session, key, result, title=title) for result in results]
     else:
+        anchored_box = content.objects[index].bbox
         output = pe.reorder_image(data, page, index, behind_text=mode == "behind")
-        swap = ContentSwap(session, key, output, title)
+        swaps = [ContentSwap(session, key, output, title)]
 
     def commands():
-        return [RemoveObject(session, image.id), swap] if added else [swap]
+        update = UpdateImageAnchor(session, key, old_anchor, ImageAnchor(anchored_box, mode, fingerprint, recovery))
+        prefix = [RemoveObject(session, image.id)] if added else [restore_command] if restore_command else []
+        return [*prefix, *swaps, update]
 
     return EditPlan(title, "native", key, revision, build=commands)
 
 
-def _side_wrap(data, content, index, crop, pending, catalog, protected, mode) -> FlowBuild:
-    left, bottom, right, top = content.objects[index].bbox
-    blocks = [block for block in content.blocks
+def _overlapping_blocks(content, bounds):
+    left, bottom, right, top = bounds
+    return [block for block in content.blocks
               if block.bbox[0] < right + _GAP and block.bbox[2] > left - _GAP
               and block.bbox[1] < top + _GAP and block.bbox[3] > bottom - _GAP]
+
+
+def _side_wrap_paragraphs(session, data, page, content, index, crop, pending, protected, mode):
+    bounds = content.objects[index].bbox
+    blocks = sorted(_overlapping_blocks(content, bounds), key=lambda block: -block.bbox[3])
     if not blocks:
-        return FlowBuild(data, "", ())
-    if len(blocks) != 1 or any(not isinstance(obj, (Comment, ImageBox, Ink, Markup)) for obj in pending):
-        raise pe.EditRefused("Side wrapping needs one editable paragraph beside the image. Use Top and bottom here.")
-    run = blocks[0]
+        return [FlowBuild(data, "", ())]
+    if (len(blocks) > 1 and pending) or any(not isinstance(obj, (Comment, ImageBox, Ink, Markup)) for obj in pending):
+        raise pe.EditRefused("Save other pending page objects before applying side wrapping.")
+    results = []
+    for i, block in enumerate(blocks):
+        if i:
+            content = session._content_of(data, page)
+            images = [obj for obj in content.objects if obj.kind == "image" and obj.bbox == bounds]
+            candidates = [run for run in content.blocks if run.text == block.text
+                          and abs(run.baseline[0] - block.baseline[0]) < .1]
+            if len(images) != 1 or len(candidates) != 1:
+                raise pe.EditRefused("Adjacent paragraphs cannot be identified after wrapping. Use Top and bottom.")
+            index, block = images[0].index, candidates[0]
+        last = i == len(blocks) - 1
+        result = _side_wrap(data, content, index, crop, pending, session.catalog, protected, mode, block, last)
+        if not last and result.continuation_count:
+            raise pe.EditRefused("Side wrapping intersects a page break here. Use Top and bottom.")
+        results.append(result)
+        data = result.data
+    return results
+
+
+def _side_wrap(data, content, index, crop, pending, catalog, protected, mode, run, clear_below) -> FlowBuild:
+    left, bottom, right, top = content.objects[index].bbox
     draft = prepare_flow(data, run, crop, 0, pending, protected_successors=protected, fixed_image=index)
     face, _, _, note = draft.layout(draft.text, catalog)
     style = draft.style
@@ -154,9 +220,13 @@ def _side_wrap(data, content, index, crop, pending, catalog, protected, mode) ->
     near_image = [obj.bbox[3] for obj in below
                   if obj.bbox[0] < right + _GAP and obj.bbox[2] > left - _GAP
                   and obj.bbox[3] + delta > bottom - _GAP]
-    if near_image:
+    if clear_below and near_image:
         delta = min(delta, bottom - _GAP - max(near_image))
-    return draft.build_placements(face, placements, delta, note)
+    outcome = draft.build_placements(face, placements, delta, note, recover_image=True)
+    original = [(line.text, *line.baseline) for line in draft.lines]
+    if not outcome.continuation_count and not outcome.annotations:
+        outcome = replace(outcome, image_recovery=recovery_step(original, placements, draft.downstream, delta))
+    return outcome
 
 
 def _contour_intervals(alpha, rect, line_bottom, line_top, *, through):
@@ -263,8 +333,10 @@ def _clear_image_band(data, page, content, index, crop, pending) -> FlowBuild:
                     if name in continuation.obj:
                         del continuation.obj[name]
                 pdf.pages.insert(page + i, continuation)
+        original_annots = annotation_origins(pdf, page, moves)
         move_annotations(pdf, page, tuple(moves))
+        recovery = pagination_record(pdf, page, groups, moves, original_annots)
         output = io.BytesIO()
         pdf.save(output)
     count = len(groups) - 1
-    return FlowBuild(output.getvalue(), "", tuple(moves), count, tuple(range(1, count + 1)))
+    return FlowBuild(output.getvalue(), "", tuple(moves), count, tuple(range(1, count + 1)), image_recovery=recovery)

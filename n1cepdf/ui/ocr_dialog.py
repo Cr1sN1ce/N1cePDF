@@ -41,7 +41,7 @@ class OcrDialog(QDialog):
         form.addRow('Язык', self.language)
         self.scope = QComboBox()
         self.scope.addItems(['Текущая страница', 'Выбранные страницы', 'Весь документ',
-                             'Автоматически: страницы без текста'])
+                             'Автоматически: страницы без текста', 'Весь документ: сканы и области изображений'])
         form.addRow('Область', self.scope)
         self.pages = QLineEdit(str(tab.view.current_page+1))
         form.addRow('Страницы (1,3-5)', self.pages)
@@ -150,8 +150,10 @@ class OcrDialog(QDialog):
                 def wait(self, timeout): return shutdown.wait(timeout) or cancel.is_set()
             with tab.doc_lock:
                 data = tab.doc.snapshot_bytes()
-            return recognize_pdf(data, pages, language, Cancellation(), signals.changed.emit,
-                                 automatic=scope == 3, excluded=excluded)
+            options = dict(automatic=scope == 3, excluded=excluded)
+            if scope == 4:
+                options["hybrid"] = True
+            return recognize_pdf(data, pages, language, Cancellation(), signals.changed.emit, **options)
 
         def finish():
             progress.blockSignals(True)
