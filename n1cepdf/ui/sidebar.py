@@ -249,9 +249,14 @@ class Sidebar(QTabWidget):
         self.thumbs = ThumbnailPanel()
         self.bookmarks = BookmarksPanel()
         self.search = SearchPanel()
+        self.document_text = QTreeWidget()
+        self.document_text.setHeaderLabel("Double-click a text block to edit")
+        self.document_text.setWordWrap(True)
+        self.document_text.setAccessibleName("Document text")
         self.addTab(self.thumbs, "Pages")
         self.addTab(self.bookmarks, "Bookmarks")
         self.addTab(self.search, "Search")
+        self.addTab(self.document_text, "Text")
         self.setMinimumWidth(190)
 
     def show_search(self) -> None:

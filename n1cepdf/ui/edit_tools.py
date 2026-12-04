@@ -19,7 +19,7 @@ TOOLS: tuple[Tool, ...] = (
     Tool("select", "Select / Move Objects", "select", "S", "ArrowCursor",
          "Click an added object to select it; drag to move, drag handles to resize."),
     Tool("flow_text", "Edit Text with Reflow", "text_edit", "T", "IBeamCursor",
-         "Click to edit a paragraph. Shift-click selects one line. Ctrl+Enter applies the reflow; Esc cancels."),
+         "Click to edit text. The Text sidebar lists all pages. Shift-click selects one line."),
     Tool("add_text", "Add Text", "text_add", "Shift+T", "CrossCursor",
          "Click on the page to create a text box, then type."),
     Tool("edit_images", "Edit Images", "image_edit", "I", "ArrowCursor",

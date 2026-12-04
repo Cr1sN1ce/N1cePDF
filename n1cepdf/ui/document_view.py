@@ -472,6 +472,12 @@ class DocumentView(QGraphicsView):
             return
         super().keyPressEvent(e)
 
+    def contextMenuEvent(self, e) -> None:  # noqa: N802
+        if self.tool_handler is not None and self.tool_handler.image_context_menu(e.pos(), e.globalPos()):
+            e.accept()
+            return
+        super().contextMenuEvent(e)
+
     def mousePressEvent(self, e) -> None:  # noqa: N802
         if (e.button() == Qt.MouseButton.LeftButton and self.tool_handler is not None
                 and self.tool_handler.mouse_press(e)):

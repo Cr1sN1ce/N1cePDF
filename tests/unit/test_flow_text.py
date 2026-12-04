@@ -11,7 +11,7 @@ from reportlab.pdfgen import canvas
 from n1cepdf.core.document import PdfDocument
 from n1cepdf.core.file_manager import save_atomic
 from n1cepdf.edit.flow_text import ReflowSwap, prepare_flow
-from n1cepdf.edit.objects import Comment, Ink, Markup
+from n1cepdf.edit.objects import Comment, ImageBox, Ink, Markup
 from n1cepdf.edit.pdfium_edit import EditRefused
 from n1cepdf.edit.writer import apply_layer
 from n1cepdf.edit.session import EditSession
@@ -94,6 +94,66 @@ def test_reflow_moves_text_and_graphics_and_round_trips(tmp_path):
             saved = EditSession(reopened)
             assert "Țară nouă" in {r.text for r in saved.inspect_page(0).runs}
             assert [r.text for r in saved.inspect_page(1).runs] == ["Second page stays"]
+        finally:
+            reopened.close()
+    finally:
+        doc.close()
+
+
+def test_reflow_moves_all_fragments_of_tightly_spaced_next_line(tmp_path):
+    path = tmp_path / "tight-lines.pdf"
+    c = canvas.Canvas(str(path), pagesize=(360, 480))
+    c.setFont("Helvetica", 12)
+    c.drawString(35, 400, "Editing glyphs")
+    c.drawString(35, 392, "NEXT")
+    c.drawString(70, 392, "line")
+    c.save()
+    doc = PdfDocument.open(path)
+    try:
+        session = EditSession(doc)
+        before = session.inspect_page(0)
+        line = next(r for r in before.runs if r.text.strip() == "Editing glyphs")
+        following = next(r for r in before.runs if r.text == "NEXT line")
+        assert following.bbox[3] > line.bbox[1]
+        draft = prepare_flow(doc.snapshot_bytes(), line, doc.page_crop_box(0), 0)
+        assert {o.index for o in draft.downstream} == {i for i, _, _ in following.targets}
+        value = "Editing glyphs\nInserted row"
+        result = draft.build(value, session.catalog)
+        session.push(ReflowSwap(session, doc.page_key(0), result))
+        after = session.inspect_page(0).runs
+        moved_line = next(r for r in after if r.text == following.text)
+        inserted = next(r for r in after if r.text.strip() == "Inserted row")
+        assert moved_line.baseline[1] < following.baseline[1]
+        assert moved_line.bbox[3] < inserted.bbox[1]
+    finally:
+        doc.close()
+
+
+def test_reflow_moves_pending_image_and_keeps_it_editable_after_save(tmp_path):
+    doc = PdfDocument.open(flow_fixture(tmp_path / "pending-image.pdf"))
+    try:
+        session = EditSession(doc)
+        key = doc.page_key(0)
+        buffer = io.BytesIO()
+        Image.new("RGB", (12, 12), "blue").save(buffer, "PNG")
+        image = ImageBox(key, 190, 235, 220, 265, buffer.getvalue())
+        session.add_object(image)
+        block = next(b for b in session.inspect_page(0).blocks if b.text.startswith("First line"))
+        draft = prepare_flow(doc.snapshot_bytes(), block, doc.page_crop_box(0), 0, (image,))
+        value = "First line\nSecond line\nThird line"
+        preview = draft.build(value, session.catalog, preview=True)
+        with pikepdf.open(io.BytesIO(preview.data)) as pdf:
+            assert sum(str(o.get("/Subtype", "")) == "/Image" for o in pdf.pages[0].Resources.XObject.values()) == 2
+        session.push(ReflowSwap(session, key, draft.build(value, session.catalog)))
+        expected = (190, 220, 220, 250)
+        moved_image = session.layer.get(image.id)
+        assert (moved_image.x0, moved_image.y0, moved_image.x1, moved_image.y1) == expected
+        output = tmp_path / "saved-image.pdf"
+        save_atomic(doc, output, session=session)
+        reopened = PdfDocument.open(output)
+        try:
+            assert any(o.kind == "image" and o.bbox == pytest.approx(expected)
+                       for o in EditSession(reopened).inspect_page(0).objects)
         finally:
             reopened.close()
     finally:

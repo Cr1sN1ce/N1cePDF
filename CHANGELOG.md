@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.1.9
+
+- Read editable text across all PDF pages and navigate to it from the Text sidebar.
+- Change image stacking and text wrapping from the image context menu, including contour wrapping for transparent images.
+- Preserve the new text and image layout when saving a PDF.
+
+## 1.1.8
+
+- Insert images from files or the clipboard during inline text editing.
+- Keep inserted images editable after saving and reopening a PDF.
+- Move tightly spaced lines as a whole and keep them visible during reflow.
+
 ## 1.1.7
 
 - Fill text fields, checkboxes and lists on the PDF page.
