@@ -1,6 +1,7 @@
 """Local, cancellable Tesseract OCR. No Qt or network dependencies."""
 from __future__ import annotations
 import csv
+from contextlib import closing
 import io
 import os
 import shutil
@@ -11,6 +12,7 @@ import time
 from pathlib import Path
 from dataclasses import dataclass
 import pypdfium2 as pdfium
+import pypdfium2.raw as pdfium_raw
 from .pdfium_lock import PDFIUM_LOCK
 from ..edit.geometry import PageTransform, rects_intersect
 from .ocr_layout import OcrWord, bounds, segment_rows
@@ -119,8 +121,43 @@ def parse_lines(tsv, page, transform, native=()):
     return result
 
 
+def _region_bounds(page, crop):
+    regions = []
+    for obj in page.get_objects(max_depth=1):
+        try:
+            if obj.type not in (pdfium_raw.FPDF_PAGEOBJ_IMAGE, pdfium_raw.FPDF_PAGEOBJ_FORM):
+                continue
+            left, bottom, right, top = obj.get_bounds()
+            rect = (max(crop[0], left), max(crop[1], bottom), min(crop[2], right), min(crop[3], top))
+            if rect[2] - rect[0] < 12 or rect[3] - rect[1] < 12:
+                continue
+            # Merge intersecting windows so a word cannot be recognized twice.
+            while (overlap := next((box for box in regions if rects_intersect(rect, box)), None)) is not None:
+                regions.remove(overlap)
+                rect = (min(rect[0], overlap[0]), min(rect[1], overlap[1]),
+                        max(rect[2], overlap[2]), max(rect[3], overlap[3]))
+            regions.append(rect)
+        finally:
+            obj.close()
+    return sorted(regions, key=lambda rect: (-rect[3], rect[0]))
+
+
+def _render_region(data, index, crop, region):
+    with PDFIUM_LOCK:
+        with pdfium.PdfDocument(data) as doc, closing(doc[index]) as page:
+            page.set_rotation(0)
+            scale = min(300 / 72, 8000 / max(region[2] - region[0], region[3] - region[1]))
+            cuts = (region[0] - crop[0], region[1] - crop[1], crop[2] - region[2], crop[3] - region[3])
+            bitmap = page.render(scale=scale, crop=cuts)
+            try:
+                image = bitmap.to_pil().convert("RGB").copy()
+            finally:
+                bitmap.close()
+            return image, PageTransform(region, 0, image.width, image.height)
+
+
 def recognize_pdf(data, pages, language, cancel, progress=lambda done, total: None,
-                  automatic=False, excluded=None, engine=None):
+                  automatic=False, excluded=None, engine=None, hybrid=False):
     """Return all results atomically; cancellation/errors never commit partial pages.
 
     Automatic mode skips pages with text; manual mode recognizes image text on mixed pages,
@@ -135,33 +172,18 @@ def recognize_pdf(data, pages, language, cancel, progress=lambda done, total: No
         _check(cancel)
         # PDFium is not thread safe. Release its lock before the external OCR process.
         with PDFIUM_LOCK:
-            doc = pdfium.PdfDocument(data)
-            try:
-                page = doc[index]
-                try:
-                    textpage = page.get_textpage()
-                    try:
-                        has_text = bool(textpage.get_text_range().strip())
-                        native = [textpage.get_rect(i) for i in range(textpage.count_rects())] if has_text else []
-                    finally:
-                        textpage.close()
-                    if automatic and has_text:
-                        image = None
-                    else:
-                        page.set_rotation(0)
-                        crop = page.get_bbox()
-                        scale = min(300 / 72, 8000 / max(page.get_size()))
-                        bitmap = page.render(scale=scale)
-                        try:
-                            image = bitmap.to_pil().convert('RGB').copy()
-                        finally:
-                            bitmap.close()
-                        transform = PageTransform(tuple(crop), 0, image.width, image.height)
-                finally:
-                    page.close()
-            finally:
-                doc.close()
-        if image is not None:
+            with pdfium.PdfDocument(data) as doc, closing(doc[index]) as page, closing(page.get_textpage()) as textpage:
+                has_text = bool(textpage.get_text_range().strip())
+                native = [textpage.get_rect(i) for i in range(textpage.count_rects())] if has_text else []
+                page.set_rotation(0)
+                crop = tuple(page.get_bbox())
+                if automatic and has_text:
+                    regions = []
+                else:
+                    regions = _region_bounds(page, crop) if hybrid and has_text else [crop]
+        for region in regions:
+            _check(cancel)
+            image, transform = _render_region(data, index, crop, region)
             try:
                 tsv = engine.recognize(image, language, cancel)
                 from dataclasses import replace

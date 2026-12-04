@@ -21,6 +21,7 @@ from ..core.errors import (EncryptedSaveRefused, InvalidPdfError, N1cePdfError, 
 from ..core.file_manager import same_file, save_atomic
 from ..core.renderer import PageRenderer
 from ..core.validation import parse_page_ranges
+from ..edit.image_import import IMAGE_EXTENSIONS
 from ..runtime import install_excepthook, resource_path, set_windows_app_id, setup_logging
 from ..services.recent import RecentFiles
 from .document_tab import DocumentTab
@@ -106,6 +107,7 @@ class MainWindow(QMainWindow):
         add("cancel_edit", "Cancel Operation", self.cancel_edit, "Esc")
         add("select_all", "Select &All", self.select_all, K.SelectAll)
         add("document_text", "Document &Text", lambda: self._with_tab(lambda t: t.show_document_text()), None)
+        add("document_editing", "&Document Editing…", self.edit_document, None)
         add("properties_panel", "&Properties Panel", self.toggle_properties, "F10", None, "Show/hide the Properties panel (F10)",
             checkable=True)
         self.act["properties_panel"].setChecked(True)
@@ -153,10 +155,11 @@ class MainWindow(QMainWindow):
         spec = {
             "&File": ["home", "open", "save", "save_as", None, "close", None, "exit"],
             "&Edit": ["undo", "redo", None, "copy", "paste", "delete_selected", None, "select_all", None,
-                      "document_text", "cancel_edit"],
+                      "document_text", "document_editing", "cancel_edit"],
             "&View": ["zoom_in", "zoom_out", "fit_width", "fit_page", "actual", None, "prev", "next",
                       None, "sidebar"],
             "&Document": ["rotate", "insert", "delete", None, "extract", "merge"],
+            "&Insert": ["tool_add_text", "tool_add_image", "tool_shapes", "tool_comment", "insert"],
             "&Tools": ["ocr", "search", "properties", "properties_panel", None] + ["tool_" + t.id for t in TOOLS],
             "&Help": ["about"],
         }
@@ -217,8 +220,56 @@ class MainWindow(QMainWindow):
             et.addAction(a["tool_" + t.id])
             if t.id in ("browse", "edit_images", "add_image", "strike", "draw"):
                 et.addSeparator()
+        et.addSeparator()
+        et.addAction(a["document_editing"])
         self.edit_toolbar = et
-        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, et)
+        self.image_toolbar = QToolBar("Image Format", self)
+        self.image_toolbar.setMovable(False)
+        self.image_toolbar.addWidget(QLabel("Image Format"))
+        self.image_toolbar.addAction(a["delete_selected"])
+        self.image_wrap = QComboBox()
+        self.image_wrap.setAccessibleName("Image text wrapping")
+        self.image_wrap.addItem("Text wrapping…", None)
+        from ..edit.flow_image import IMAGE_LAYOUTS
+        for mode, label in IMAGE_LAYOUTS:
+            self.image_wrap.addItem(make_icon("wrap_" + mode, self.palette().windowText().color().name()), label, mode)
+        self.image_wrap.activated.connect(self._change_image_wrap)
+        self.image_toolbar.addWidget(self.image_wrap)
+        self.ribbon = QTabWidget()
+        self.ribbon.setAccessibleName("Editor ribbon")
+        self.ribbon.setDocumentMode(True)
+        self.ribbon.setFixedHeight(76)
+        self.ribbon.setUsesScrollButtons(True)
+        host = QToolBar("Ribbon", self)
+        host.setMovable(False)
+        host.addWidget(self.ribbon)
+        self.ribbon_host = host
+
+        def tab(label, names):
+            strip = QToolBar(label)
+            strip.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+            strip.setIconSize(QSize(18, 18))
+            for name in names:
+                strip.addAction(a[name])
+            self.ribbon.addTab(strip, label)
+
+        tab("File", ("home", "open", "save", "save_as", "close"))
+        self.ribbon.addTab(et, "Home")
+        tab("Insert", ("tool_add_text", "tool_add_image", "tool_shapes", "tool_comment", "insert"))
+        tab("Layout", ("rotate", "delete", "extract", "merge"))
+        tab("Review", ("ocr", "tool_highlight", "tool_underline", "tool_strike", "document_text"))
+        tab("View", ("actual", "fit_width", "fit_page", "sidebar", "properties_panel", "search"))
+        self._image_ribbon_index = self.ribbon.addTab(self.image_toolbar, "Image Format")
+        self.ribbon.setTabVisible(self._image_ribbon_index, False)
+        self.ribbon.setCurrentWidget(et)
+        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, host)
+
+    def _change_image_wrap(self, row):
+        tab = self.cur()
+        mode = self.image_wrap.itemData(row)
+        if tab is not None and mode is not None and (image := tab.controller.selected_image()):
+            tab.controller.apply_image_layout(*image, mode)
+        self.image_wrap.setCurrentIndex(0)
 
     def _make_statusbar(self) -> None:
         sb = self.statusBar()
@@ -291,11 +342,13 @@ class MainWindow(QMainWindow):
         self.welcome.return_button.setVisible(t is not None)
         self.stack.setCurrentWidget(self.tabs if has else self.welcome)
         self.toolbar.setVisible(has)
-        self.edit_toolbar.setVisible(has)
+        self.ribbon_host.setVisible(has)
+        self.ribbon.setTabVisible(self._image_ribbon_index, bool(has and t.controller.selected_image()))
         doc_actions = ("save_as", "close", "copy", "select_all", "zoom_in", "zoom_out", "fit_width",
                        "fit_page", "actual", "sidebar", "prev", "next", "rotate", "insert", "delete",
                        "extract", "search", "properties", "page_spin", "page_total", "zoom_combo", "paste",
-                       "delete_selected", "cancel_edit", "properties_panel", "ocr", "document_text") + tuple("tool_" + t.id for t in TOOLS)
+                       "delete_selected", "cancel_edit", "properties_panel", "ocr", "document_text",
+                       "document_editing") + tuple("tool_" + t.id for t in TOOLS)
         for n in doc_actions:
             self.act[n].setEnabled(has)
         for n in ("merge", "open", "exit", "about"):
@@ -323,7 +376,7 @@ class MainWindow(QMainWindow):
         self.act["delete"].setEnabled(t.doc.page_count > 1)
         if t.controller.flow is not None:
             for action in ("undo", "redo", "rotate", "insert", "delete", "extract", "ocr",
-                           "paste", "delete_selected", "search", "select_all") + tuple(
+                           "paste", "delete_selected", "search", "select_all", "document_editing") + tuple(
                                "tool_" + tool.id for tool in TOOLS if tool.id != "add_image"):
                 self.act[action].setEnabled(False)
         self.act["sidebar"].setChecked(t.sidebar.isVisibleTo(t))
@@ -435,6 +488,7 @@ class MainWindow(QMainWindow):
         tab.zoom_changed.connect(lambda z, t=tab: self._on_tab_zoom(t, z))
         tab.state_changed.connect(self._update_ui)
         tab.controller.tool_changed.connect(lambda _t, tb=tab: self._update_ui() if tb is self.cur() else None)
+        tab.controller.selection_changed.connect(lambda _o, tb=tab: self._update_ui() if tb is self.cur() else None)
         tab.message.connect(self.statusBar().showMessage)
         idx = self.tabs.addTab(tab, tab.title())
         self.tabs.setCurrentIndex(idx)
@@ -460,13 +514,30 @@ class MainWindow(QMainWindow):
         return [u.toLocalFile() for u in mime.urls() if u.isLocalFile() and u.toLocalFile().lower().endswith(".pdf")]
 
     def dragEnterEvent(self, e) -> None:  # noqa: N802
-        if e.mimeData().hasUrls() and self._pdf_urls(e.mimeData()):
+        if self._pdf_urls(e.mimeData()) or (self.cur() is not None and self._image_urls(e.mimeData())):
             e.acceptProposedAction()
 
+    @staticmethod
+    def _image_urls(mime) -> list[str]:
+        return [u.toLocalFile() for u in mime.urls()
+                if u.isLocalFile() and Path(u.toLocalFile()).suffix.lower() in IMAGE_EXTENSIONS]
+
     def dropEvent(self, e) -> None:  # noqa: N802
-        for p in self._pdf_urls(e.mimeData()):
+        tab = self.cur()
+        images = self._image_urls(e.mimeData())
+        if tab and images and not tab.busy and not tab.reloading:
+            point = tab.view.viewport().mapFromGlobal(self.mapToGlobal(e.position().toPoint()))
+            page, x, y, inside = tab.view.locate(point)
+            if inside:
+                x, y = tab.controller.overlay.transform(page).to_pdf(x, y)
+                tab.controller.insert_image_at(page, x, y, images[0])
+                e.acceptProposedAction()
+                return
+        paths = self._pdf_urls(e.mimeData())
+        for p in paths:
             self.open_path(p)
-        e.acceptProposedAction()
+        if paths:
+            e.acceptProposedAction()
 
     # ------------------------------------------------------------------ saving
     def _confirm_overwrite(self, name: str) -> str:
@@ -644,6 +715,38 @@ class MainWindow(QMainWindow):
 
     def paste(self) -> None:
         self._with_tab(lambda t: t.controller.paste())
+
+    def edit_document(self) -> None:
+        tab = self.cur()
+        if tab is None or not tab._can_edit() or tab.doc.modified:
+            self.statusBar().showMessage("Save pending PDF edits before opening Document Editing.")
+            return
+        renderer, revision = tab.renderer, tab.doc.revision
+
+        def ready(pages):
+            if pages is None or tab.is_closed or tab.doc.revision != revision or tab.renderer is not renderer:
+                return
+            if (not any(blocks for blocks, _, _ in pages)
+                    or any(missing or complex_page is True for _, missing, complex_page in pages)
+                    or tab.session.layer.all()):
+                QMessageBox.information(self, "Document Editing",
+                                        "This PDF contains graphics, annotations, or text that cannot be reconstructed "
+                                        "safely. Use Original Layout tools for this document.")
+                return
+            from .document_editor import RichDocumentEditor
+            from ..edit.pdfium_edit import EditRefused
+            try:
+                editor = RichDocumentEditor(self, tab.doc.path, pages)
+            except EditRefused as error:
+                QMessageBox.information(self, "Document Editing", f"{error} Use Original Layout tools.")
+                return
+            if editor.exec() and editor.output is not None:
+                self.open_path(str(editor.output))
+            editor.deleteLater()
+
+        self._run(renderer.document_text_index, ready,
+                  lambda error: self.statusBar().showMessage(f"Could not read document text ({type(error).__name__})."),
+                  "Reading document text…", tab)
 
     def toggle_properties(self) -> None:
         self._with_tab(lambda t: t.toggle_properties())

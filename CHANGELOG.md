@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.2.0
+
+- Restore paginated Square, Tight and Through wrapping, including links and text markup split across continuation pages.
+
+- Restore text, links and annotations from verified continuation pages when repositioning an image with Top and bottom or inline wrapping.
+
+- Reconstruct regularly aligned borderless tables and rectangular merged cells in ruled tables.
+- Restore the previous text layout when repositioning an image with a verified same-page wrapping record.
+
+- Reconstruct regular ruled tables as editable cells and insert tables in Document Editing.
+- Rewrite supported nested text arrays without changing other invocations of the same Form.
+- Remember the image wrapping mode in the saved PDF and reapply it on movement or resizing.
+
+- Add continuous rich-text editing and searchable PDF export for supported text-only layouts.
+- Show read-only text from nested PDF objects alongside editable text in the Text sidebar.
+- Add region-based OCR for mixed pages, additional image formats and a contextual image-wrapping selector.
+
 ## 1.1.9
 
 - Read editable text across all PDF pages and navigate to it from the Text sidebar.

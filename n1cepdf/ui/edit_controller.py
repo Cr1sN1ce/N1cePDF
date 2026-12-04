@@ -6,28 +6,26 @@ is an undoable command. Existing text/images are changed through verified PDFium
 computed on a worker thread and shown to the user (with all warnings) before being applied.
 """
 from __future__ import annotations
-import io
 import logging
 from dataclasses import dataclass, field, fields, replace
-from pathlib import Path
 from PySide6.QtCore import QBuffer, QIODevice, QObject, QPointF, Qt, Signal
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QFileDialog, QInputDialog, QMenu, QMessageBox
-from PIL import Image
 from ..edit import pdfium_edit as pe
 from ..edit.geometry import Rect, point_in_rect
+from ..edit.image_import import IMAGE_FILTER, MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS, ImageImportError, read_image
 from ..edit.objects import (Comment, EditObject, ImageBox, Ink, Markup, Shape, TextBox, bbox, moved, new_id,
                             with_rect)
 from ..edit.preview import display_bounds
 from ..edit.session import EditPlan, EditRefused
-from ..edit.writer import MAX_IMAGE_PIXELS, fit_text_box
+from ..edit.writer import fit_text_box
 from .edit_overlay import EditOverlay
+from .icons import make_icon
 from .edit_tools import MARKUP_TOOLS, TOOL_BY_ID
 from .properties_panel import PropertiesPanel, ToolOptions
 from .text_dialog import EditPlanDialog
 
 log = logging.getLogger(__name__)
-MAX_IMAGE_BYTES = 50 * 1024 * 1024
 PX_PER_PT = 96.0 / 72.0
 _RESIZE_CURSORS = {"tl": "SizeFDiagCursor", "br": "SizeFDiagCursor", "tr": "SizeBDiagCursor",
                    "bl": "SizeBDiagCursor", "t": "SizeVerCursor", "b": "SizeVerCursor",
@@ -523,35 +521,36 @@ class EditController(QObject):
     # ------------------------------------------------------------------ tool: add image
     def _ask_image_path(self) -> str | None:
         path, _ = QFileDialog.getOpenFileName(self.tab, "Choose image", "",
-                                              "Images (*.png *.jpg *.jpeg *.webp);;All files (*)")
+                                              IMAGE_FILTER)
         return path or None
 
     def _load_image(self, path: str) -> tuple[bytes, int, int] | None:
         try:
-            p = Path(path)
-            if p.stat().st_size > MAX_IMAGE_BYTES:
-                self._inform("Image too large", "Images larger than 50 MiB are not supported.")
-                return None
-            data = p.read_bytes()
-            with Image.open(io.BytesIO(data)) as im:
-                if (im.format or "").upper() not in ("PNG", "JPEG", "WEBP"):
-                    self._inform("Unsupported image", "Only PNG, JPEG and WebP images are supported.")
-                    return None
-                return data, im.width, im.height
-        except Exception as ex:  # noqa: BLE001 - untrusted file
-            log.warning("image load failed: %s", type(ex).__name__)
-            self._inform("Cannot read image", "The file could not be read as a PNG, JPEG or WebP image.")
+            return read_image(path)
+        except (OSError, ImageImportError) as ex:
+            self._inform("Cannot read image", str(ex))
             return None
 
     def _press_add_image(self, page, x, y, tr, px, py, e) -> None:
-        path = self._ask_image_path()
+        self.insert_image_at(page, px, py)
+
+    def insert_image_at(self, page, px, py, path=None):
+        path = path or self._ask_image_path()
         if not path:
             return
         loaded = self._load_image(path)
         if loaded is None:
             return
-        data, wpx, hpx = loaded
-        self._place_image(page, px, py, data, wpx, hpx)
+        self._queue_image(self.tab.doc.page_key(page), px, py, loaded)
+
+    def _queue_image(self, key, px, py, loaded):
+        def place():
+            page = self.tab.doc.index_of_key(key)
+            if page is None:
+                self._say("The insertion page is no longer available.")
+                return
+            self._place_image(page, px, py, *loaded)
+        self._apply_flow_then(place)
 
     def _place_image(self, page: int, px: float, py: float, data: bytes, wpx: int, hpx: int) -> None:
         left, bottom, right, top = self.tab.doc.page_crop_box(page)
@@ -690,6 +689,29 @@ class EditController(QObject):
         else:
             self._open_flow(page, *block.baseline, preferred_run=block)
 
+    def edit_form_region(self, page, region):
+        if self.flow is not None:
+            self._say("Finish the active text edit before editing a form occurrence.")
+            return
+        from ..edit.commands import ContentSwap
+        from ..edit.nested_text import replace_form_text
+        self.view.go_to_page(page)
+        value, accepted = QInputDialog.getText(self.tab, "Edit form text occurrence", "Replacement text:",
+                                              text=region.text)
+        if not accepted or value == region.text:
+            return
+        key, revision = self.tab.doc.page_key(page), self.tab.doc.revision
+
+        def plan():
+            if self.tab.doc.revision != revision:
+                raise EditRefused("Select the form text again. The document changed.")
+            result = replace_form_text(self.tab.doc.snapshot_bytes(), page, region, value)
+            title = "Edit form text occurrence"
+            return EditPlan(title, "native", key, revision,
+                            build=lambda: [ContentSwap(self.session, key, result, title)])
+
+        self._run_plan(plan)
+
     def _open_flow(self, page, px, py, line_only=False, preferred_run=None) -> None:
         if self._preparing_flow or self._planning or self.tab.busy or self.tab.reloading:
             return
@@ -773,10 +795,27 @@ class EditController(QObject):
         overlay = self._hit_layer(key, px, py, (ImageBox,))
         revision = self.tab.doc.revision
 
+        def show_page_menu(content):
+            if self.tab.doc.revision != revision:
+                return
+            clipboard = QGuiApplication.clipboard()
+            paste_image = clipboard.mimeData() is not None and clipboard.mimeData().hasImage()
+            runs = [run for run in content.runs if point_in_rect(px, py, run.bbox, 2)]
+            if not paste_image and not runs:
+                return
+            menu = QMenu(self.view)
+            if runs:
+                run = min(runs, key=lambda row: abs(py - row.baseline[1]))
+                menu.addAction("Edit line in original position…", lambda: self.edit_fixed_line(key, run))
+            if paste_image:
+                menu.addAction("Paste image here", lambda: self.paste_image(key, px, py))
+            menu.aboutToHide.connect(menu.deleteLater)
+            menu.popup(global_point)
+
         def show(image):
             if self.tab.doc.revision != revision or self.tab.reloading:
                 return
-            from ..edit.flow_image import IMAGE_LAYOUTS, plan_image_layout
+            from ..edit.flow_image import IMAGE_LAYOUTS
             menu = QMenu(self.view)
             move = menu.addAction("Move or resize")
 
@@ -817,10 +856,9 @@ class EditController(QObject):
             move.triggered.connect(lambda: with_current_image(select_image))
             menu.addSeparator()
             for mode, label in IMAGE_LAYOUTS:
-                action = menu.addAction(label)
+                action = menu.addAction(make_icon("wrap_" + mode, menu.palette().windowText().color().name()), label)
                 action.triggered.connect(lambda _checked=False, mode=mode: with_current_image(
-                    lambda index, page_key, current: self._run_plan(
-                        lambda: plan_image_layout(self.session, index, page_key, current, mode))))
+                    lambda index, page_key, current: self.apply_image_layout(index, page_key, current, mode)))
             menu.aboutToHide.connect(menu.deleteLater)
             menu.popup(global_point)
 
@@ -832,8 +870,32 @@ class EditController(QObject):
                               if obj.kind == "image" and point_in_rect(px, py, obj.bbox, 1)), None)
                 if image is not None:
                     show(image)
+                else:
+                    show_page_menu(content)
             self._with_page_content(page, pick)
         return True
+
+    def edit_fixed_line(self, key, run):
+        if self.flow is not None:
+            self._say("Finish the active text edit before editing this line.")
+            return
+        value, accepted = QInputDialog.getText(self.tab, "Edit line in original position",
+                                              "Replacement text:", text=run.text.strip())
+        if accepted and value != run.text.strip():
+            self._run_plan(lambda: self.session.plan_text_edit(key, run, value))
+
+    def apply_image_layout(self, page, key, image, mode):
+        from ..edit.flow_image import plan_image_layout
+        self._run_plan(lambda: plan_image_layout(self.session, page, key, image, mode))
+
+    def selected_image(self):
+        obj = self.selected_object()
+        if isinstance(obj, ImageBox):
+            page = self.tab.doc.index_of_key(obj.page_key)
+            return (page, obj.page_key, obj) if page is not None else None
+        if self.existing is not None and self.existing.kind == "image":
+            return self.existing.page, self.existing.key, self.existing.info
+        return None
 
     def _pick_image(self, page: int, content: pe.PageContent, px: float, py: float) -> None:
         cands = [o for o in content.objects if o.kind == "image" and point_in_rect(px, py, o.bbox, 1.0)]
@@ -1055,7 +1117,7 @@ class EditController(QObject):
         self._say(f"Copied {o.kind}.")
         return True
 
-    def paste(self) -> bool:
+    def paste_image(self, key=None, x=None, y=None) -> bool:
         img = QGuiApplication.clipboard().image()
         if not img.isNull():
             buf = QBuffer()
@@ -1067,15 +1129,24 @@ class EditController(QObject):
             if len(data) > MAX_IMAGE_BYTES:
                 self._say("Images larger than 50 MiB are not supported.")
                 return False
+            if key is not None:
+                self._queue_image(key, x, y, (data, width, height))
+                return True
             if self.flow is not None:
-                page = self.flow.page
                 draft = self.flow.draft
                 x, y = draft.run.baseline[0], draft.run.bbox[1] - draft.leading
-                return self.flow.apply(lambda: self._place_image(page, x, y, data, width, height))
+                self._queue_image(self.flow.key, x, y, (data, width, height))
+                return True
             page = self.view.current_page
             crop = self.tab.doc.page_crop_box(page)
             self._place_image(page, crop[0] + 72, crop[3] - 72, data, width, height)
             return True
+        return False
+
+    def paste(self) -> bool:
+        mime = QGuiApplication.clipboard().mimeData()
+        if mime is not None and mime.hasImage():
+            return self.paste_image()
         if self.flow is not None:
             return False
         page = self.view.current_page

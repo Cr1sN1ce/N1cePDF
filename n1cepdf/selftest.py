@@ -898,6 +898,386 @@ def run_ocr_check(rep: Report) -> None:
     rep.run('offline OCR: English, Russian, Romanian', ocr)
 
 
+def run_rich_document_check(work: Path, rep: Report) -> None:
+    def edit():
+        import threading
+        from PySide6.QtGui import QFont, QTextCursor
+        from PySide6.QtWidgets import QApplication
+        from reportlab.pdfgen.canvas import Canvas
+        from .core.renderer import PageRenderer
+        from .ui.document_editor import RichDocumentEditor, export_text_document
+
+        app = QApplication.instance() or QApplication(["N1cePDF"])
+        source = work / "rich source.pdf"
+        pdf = Canvas(str(source))
+        pdf.drawString(35, 740, "First page")
+        pdf.showPage()
+        pdf.drawString(35, 740, "Second page")
+        pdf.save()
+        data = source.read_bytes()
+        with_renderer = PageRenderer(data)
+        try:
+            pages = with_renderer.document_text_index(threading.Event())
+        finally:
+            with_renderer.close()
+        editor = RichDocumentEditor(None, source, pages)
+        editor.show()
+        app.processEvents()
+        assert editor.editor.toPlainText() == "First page\nSecond page"
+        editor.editor.selectAll()
+        editor._format(lambda fmt: fmt.setFontWeight(QFont.Weight.Bold))
+        cursor = editor.editor.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        cursor.insertText("\n\u021aar\u0103 \u2014 new paragraph")
+        output = work / "rich saved.pdf"
+        export_text_document(editor.editor.document(), output)
+        renderer = PageRenderer(output.read_bytes())
+        try:
+            recovered = renderer.page_text(0)
+            assert all(text in recovered for text in ("First page", "Second page", "\u021aar\u0103"))
+            assert source.read_bytes() == data
+        finally:
+            renderer.close()
+        editor.accept()
+        return "Edited text across source pages and verified selectable Unicode text in a separate PDF"
+
+    rep.run("Document Editing: continuous rich text and searchable PDF export", edit)
+
+
+def run_nested_and_adjacent_check(work: Path, rep: Report) -> None:
+    def edit():
+        import io
+        import threading
+        from PIL import Image
+        from PySide6.QtWidgets import QApplication
+        from reportlab.pdfgen.canvas import Canvas
+        from .core.document import PdfDocument
+        from .core.renderer import PageRenderer
+        from .edit.flow_image import plan_image_layout
+        from .edit.nested_text import replace_form_text
+        from .edit.objects import ImageBox
+        from .edit.session import EditSession
+        from .services.recent import RecentFiles
+        from .ui.main_window import MainWindow
+
+        app = QApplication.instance() or QApplication(["N1cePDF"])
+        path = work / "forms and paragraphs.pdf"
+        pdf = Canvas(str(path), pagesize=(400, 520))
+        pdf.beginForm("shared")
+        pdf.drawString(0, 0, "Shared words")
+        pdf.endForm()
+        for y in (480, 455):
+            pdf.saveState()
+            pdf.translate(35, y)
+            pdf.doForm("shared")
+            pdf.restoreState()
+        pdf.showPage()
+        pdf.drawString(35, 430, "First paragraph with a few words.")
+        pdf.drawString(35, 380, "Second paragraph with a few words.")
+        pdf.save()
+        data = path.read_bytes()
+        renderer = PageRenderer(data)
+        try:
+            _, forms, _ = renderer.document_text_index(threading.Event())[0]
+        finally:
+            renderer.close()
+        result = replace_form_text(data, 0, forms[0], "Edited \u021aar\u0103")
+        renderer = PageRenderer(result)
+        try:
+            assert [r.text for r in renderer.document_text_index(threading.Event())[0][1]] == [
+                "Edited \u021aar\u0103", "Shared words",
+            ]
+        finally:
+            renderer.close()
+        path.write_bytes(result)
+        doc = PdfDocument.open(path)
+        window = MainWindow(recent=RecentFiles(work / "ribbon-recent.json"))
+        try:
+            window.show()
+            app.processEvents()
+            assert [window.ribbon.tabText(i) for i in range(window.ribbon.count())] == [
+                "File", "Home", "Insert", "Layout", "Review", "View", "Image Format",
+            ]
+            session = EditSession(doc)
+            key = doc.page_key(1)
+            stream = io.BytesIO()
+            Image.new("RGB", (24, 12), "blue").save(stream, "PNG")
+            image = ImageBox(key, 34, 340, 135, 450, stream.getvalue())
+            session.add_object(image)
+            session.commit(plan_image_layout(session, 1, key, image, "square"))
+            rows = session.inspect_page(1).runs
+            for prefix in ("First paragraph", "Second paragraph"):
+                assert next(row for row in rows if row.text.startswith(prefix)).baseline[0] >= 143
+            assert session.undo() and session.layer.get(image.id) == image
+        finally:
+            doc.close()
+            window.force_close_all()
+            window.runner.shutdown()
+            window.close()
+        return "Shared Form invocation isolated, two adjacent paragraphs wrapped, and all ribbon tabs present"
+
+    rep.run("Nested form editing, adjacent paragraph wrapping and ribbon", edit)
+
+
+def run_table_and_image_anchor_check(work: Path, rep: Report) -> None:
+    def edit():
+        import io
+        import threading
+        import pikepdf
+        from PIL import Image
+        from PySide6.QtWidgets import QApplication
+        from reportlab.pdfgen.canvas import Canvas
+        from .core.document import PdfDocument
+        from .core.file_manager import save_atomic
+        from .core.renderer import PageRenderer
+        from .edit.flow_image import plan_image_layout
+        from .edit.nested_text import replace_form_text
+        from .edit.objects import ImageBox
+        from .edit.session import EditSession
+        from .ui.document_editor import RichDocumentEditor, export_text_document
+
+        app = QApplication.instance() or QApplication(["N1cePDF"])
+        table_path = work / "ledger.pdf"
+        pdf = Canvas(str(table_path), pagesize=(400, 520))
+        for x in (40, 280):
+            pdf.line(x, 300, x, 380)
+        pdf.line(160, 300, 160, 340)
+        for y in (300, 340, 380):
+            pdf.line(40, y, 280, y)
+        for x, y, value in ((100, 355, "Item and amount"), (50, 315, "Paper"), (170, 315, "42")):
+            pdf.drawString(x, y, value)
+        pdf.showPage()
+        for y, name, count in ((400, "Product", "Quantity"), (380, "Envelopes", "22"), (360, "Folders", "15")):
+            pdf.drawString(40, y, name)
+            pdf.drawString(180, y, count)
+        pdf.save()
+        renderer = PageRenderer(table_path.read_bytes())
+        try:
+            editor = RichDocumentEditor(None, table_path, renderer.document_text_index(threading.Event()))
+            editor.show()
+            app.processEvents()
+            cell = editor.editor.document().find("42")
+            assert cell.currentTable().rows() == 2 and cell.currentTable().columns() == 2
+            assert cell.currentTable().cellAt(0, 0).columnSpan() == 2
+            other = editor.editor.document().find("Envelopes")
+            assert other.currentTable().rows() == 3
+            cell.insertText("56")
+            table_output = work / "saved ledger.pdf"
+            export_text_document(editor.editor.document(), table_output)
+        finally:
+            renderer.close()
+            editor.accept()
+        renderer = PageRenderer(table_output.read_bytes())
+        try:
+            text = " ".join(run.text for i in range(len(renderer)) for run in renderer.page_content(i).runs)
+            assert all(value in text for value in ("Item", "amount", "Paper", "56", "Envelopes")), text
+            saved_editor = RichDocumentEditor(None, table_output, renderer.document_text_index(threading.Event()))
+            assert saved_editor.editor.document().find("56").currentTable().cellAt(0, 0).columnSpan() == 2
+            assert saved_editor.editor.document().find("Envelopes").currentTable().columns() == 2
+            saved_editor.accept()
+        finally:
+            renderer.close()
+
+        source = work / "anchors and array.pdf"
+        pdf = Canvas(str(source), pagesize=(400, 520))
+        pdf.drawString(35, 400, "Paragraph at the new picture position")
+        pdf.showPage()
+        pdf.beginForm("nested")
+        pdf.addLiteral("BT /F1 12 Tf 1 0 0 1 5 20 Tm [(Hel) -10 (lo)] TJ ET")
+        pdf.endForm()
+        pdf.doForm("nested")
+        pdf.save()
+        buffer = io.BytesIO()
+        with pikepdf.open(source) as installed:
+            page = installed.pages[1]
+            next(iter(page.Resources.XObject.values())).Resources.Font = page.Resources.Font
+            installed.save(buffer)
+        data = buffer.getvalue()
+        renderer = PageRenderer(data)
+        try:
+            _, regions, _ = renderer.document_text_index(threading.Event())[1]
+            result = replace_form_text(data, 1, regions[0], "World")
+        finally:
+            renderer.close()
+        source.write_bytes(result)
+        doc = PdfDocument.open(source)
+        try:
+            session = EditSession(doc)
+            key = doc.page_key(0)
+            png = io.BytesIO()
+            Image.new("RGB", (24, 12), "red").save(png, "PNG")
+            image = ImageBox(key, 35, 200, 105, 250, png.getvalue())
+            session.add_object(image)
+            session.commit(plan_image_layout(session, 0, key, image, "square"))
+            saved = work / "persistent anchors.pdf"
+            save_atomic(doc, saved, session=session)
+        finally:
+            doc.close()
+        reopened = PdfDocument.open(saved)
+        try:
+            session = EditSession(reopened)
+            key = reopened.page_key(0)
+            info = next(obj for obj in session.inspect_page(0).objects if obj.kind == "image")
+            session.commit(session.plan_image_edit(key, 0, info, (35, 365, 105, 415)))
+            assert session.inspect_page(0).runs[0].baseline[0] >= 113
+            wrapped_file = work / "wrapped before move.pdf"
+            save_atomic(reopened, wrapped_file, session=session)
+        finally:
+            reopened.close()
+        wrapped = PdfDocument.open(wrapped_file)
+        try:
+            session = EditSession(wrapped)
+            key = wrapped.page_key(0)
+            info = next(obj for obj in session.inspect_page(0).objects if obj.kind == "image")
+            session.commit(session.plan_image_edit(key, 0, info, (35, 210, 105, 260)))
+            restored = session.inspect_page(0).runs[0]
+            assert abs(restored.baseline[0] - 35) < .1 and abs(restored.baseline[1] - 400) < .1
+            assert restored.text.strip() == "Paragraph at the new picture position"
+        finally:
+            wrapped.close()
+        renderer = PageRenderer(saved.read_bytes())
+        try:
+            assert "World" in renderer.page_text(1)
+        finally:
+            renderer.close()
+        return "Reopened merged and borderless tables, replaced a nested TJ array, and restored text after moving an image"
+
+    rep.run("Editable table, nested text array and persistent image wrapping", edit)
+
+
+def run_image_continuation_restore_check(work: Path, rep: Report) -> None:
+    def edit():
+        import io
+        import pikepdf
+        from PIL import Image
+        from reportlab.pdfgen.canvas import Canvas
+        from .core.document import PdfDocument
+        from .core.file_manager import save_atomic
+        from .edit.flow_image import plan_image_layout
+        from .edit.objects import ImageBox
+        from .edit.session import EditSession
+
+        source = work / "annotation overflow source.pdf"
+        pdf = Canvas(str(source), pagesize=(360, 480))
+        pdf.drawString(35, 440, "Heading")
+        pdf.drawString(35, 325, "Text by the picture")
+        pdf.drawString(35, 30, "Linked text near the bottom")
+        pdf.linkURL("https://example.test/restore", (35, 27, 180, 42))
+        pdf.textAnnotation("Review", (190, 26, 208, 43))
+        pdf.highlightAnnotation("Marked", (35, 27, 180, 42))
+        pdf.showPage()
+        pdf.drawString(35, 420, "Original successor")
+        pdf.save()
+        png = io.BytesIO()
+        Image.new("RGB", (32, 20), "blue").save(png, "PNG")
+        wrapped, output = work / "wrapped annotations.pdf", work / "restored annotations.pdf"
+
+        doc = PdfDocument.open(source)
+        try:
+            session = EditSession(doc)
+            key = doc.page_key(0)
+            image = ImageBox(key, 35, 250, 135, 348, png.getvalue())
+            session.add_object(image)
+            session.commit(plan_image_layout(session, 0, key, image, "block"))
+            assert doc.page_count == 3 and len(doc.pdf.pages[1].Annots) == 3
+            save_atomic(doc, wrapped, session=session)
+        finally:
+            doc.close()
+
+        doc = PdfDocument.open(wrapped)
+        try:
+            session = EditSession(doc)
+            key = doc.page_key(0)
+            image = next(obj for obj in session.inspect_page(0).objects if obj.kind == "image")
+            session.commit(session.plan_image_edit(key, 0, image, (200, 365, 300, 415)))
+            baseline = next(row.baseline for row in session.inspect_page(0).runs if row.text.startswith("Linked text"))
+            assert all(abs(a - b) < .1 for a, b in zip(baseline, (35, 30)))
+            assert doc.page_count == 2 and "Original successor" in session.inspect_page(1).runs[0].text
+            assert session.undo() and doc.page_count == 3
+            assert session.redo() and doc.page_count == 2
+            save_atomic(doc, output, session=session)
+        finally:
+            doc.close()
+
+        with pikepdf.open(output) as reopened, pikepdf.open(source) as original:
+            assert len(reopened.pages) == 2
+            link, note, highlight = reopened.pages[0].Annots
+            assert str(link.A.URI) == "https://example.test/restore" and str(note.Contents) == "Review"
+            assert list(highlight.QuadPoints) == list(original.pages[0].Annots[2].QuadPoints)
+            assert all(list(a.Rect) == list(b.Rect)
+                       for a, b in zip(reopened.pages[0].Annots, original.pages[0].Annots, strict=True))
+        return "Preserved the restored baseline, hyperlink, note and highlight after save, reopen, undo and redo"
+
+    rep.run("Image continuation restores text, links and annotations", edit)
+
+
+def run_side_wrap_restore_check(work: Path, rep: Report) -> None:
+    def check():
+        import io
+        import pikepdf
+        from PIL import Image
+        from reportlab.pdfgen.canvas import Canvas
+        from .core.document import PdfDocument
+        from .core.file_manager import save_atomic
+        from .edit.flow_image import plan_image_layout
+        from .edit.objects import ImageBox
+        from .edit.session import EditSession
+
+        source = work / "side recovery.pdf"
+        original = "One two three four five six seven eight nine ten eleven twelve"
+        url = "https://example.test/side-recovery"
+        pdf = Canvas(str(source), pagesize=(360, 480))
+        pdf.drawString(35, 65, original)
+        pdf.linkURL(url, (35, 62, 346, 78))
+        pdf.highlightAnnotation("Marked text", (35, 62, 346, 78))
+        pdf.textAnnotation("Separate note", (35, 14, 50, 27))
+        pdf.showPage()
+        pdf.drawString(35, 440, "Existing second page")
+        pdf.save()
+        with pikepdf.open(source) as pdf:
+            original_regions = [list(annot.Rect) for annot in pdf.pages[0].Annots]
+            original_quads = list(pdf.pages[0].Annots[1].QuadPoints)
+        png = io.BytesIO()
+        Image.new("RGB", (20, 20), "blue").save(png, "PNG")
+        for mode in ("square", "tight", "through"):
+            wrapped, restored = work / f"{mode}-wrapped.pdf", work / f"{mode}-restored.pdf"
+            doc = PdfDocument.open(source)
+            try:
+                session = EditSession(doc)
+                key = doc.page_key(0)
+                image = ImageBox(key, 30, 15, 258, 90, png.getvalue())
+                session.add_object(image)
+                session.commit(plan_image_layout(session, 0, key, image, mode))
+                assert doc.page_count > 2
+                assert any(annot.Subtype == "/Link" for annot in doc.pdf.pages[1].Annots)
+                save_atomic(doc, wrapped, session=session)
+            finally:
+                doc.close()
+            doc = PdfDocument.open(wrapped)
+            try:
+                session = EditSession(doc)
+                key = doc.page_key(0)
+                image = next(obj for obj in session.inspect_page(0).objects if obj.kind == "image")
+                session.commit(session.plan_image_edit(key, 0, image, (110, 220, 338, 295)))
+                assert doc.page_count == 2
+                run = next(row for row in session.inspect_page(0).runs if row.text.strip() == original)
+                assert all(abs(a - b) < .1 for a, b in zip(run.baseline, (35, 65)))
+                assert session.undo() and doc.page_count > 2
+                assert session.redo() and doc.page_count == 2
+                save_atomic(doc, restored, session=session)
+            finally:
+                doc.close()
+            with pikepdf.open(restored) as pdf:
+                link, highlight, note = pdf.pages[0].Annots
+                assert len(pdf.pages) == 2
+                assert [list(annot.Rect) for annot in (link, highlight, note)] == original_regions
+                assert str(link.A.URI) == url and str(note.Contents) == "Separate note"
+                assert list(highlight.QuadPoints) == original_quads
+        return "Square, Tight and Through restored split hyperlinks, highlights and notes after reopen"
+
+    rep.run("Side wrapping restores text and split annotations across pages", check)
+
+
 def main(argv: list[str]) -> int:
     """argv: the full command line; ``--self-test`` may be followed by a result path."""
     args = argv[1:]
@@ -922,6 +1302,16 @@ def main(argv: list[str]) -> int:
             run_image_and_line_gui_check(work, rep)
         if rep.ok and with_gui:
             run_document_text_and_wrap_gui_check(work, rep)
+        if rep.ok and with_gui:
+            run_rich_document_check(work, rep)
+        if rep.ok and with_gui:
+            run_nested_and_adjacent_check(work, rep)
+        if rep.ok and with_gui:
+            run_table_and_image_anchor_check(work, rep)
+        if rep.ok and with_gui:
+            run_image_continuation_restore_check(work, rep)
+        if rep.ok and with_gui:
+            run_side_wrap_restore_check(work, rep)
     finally:
         data = json.dumps(rep.as_dict(), indent=2, ensure_ascii=False)
         target = result_path or (work / "selftest-result.json")

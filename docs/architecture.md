@@ -1,4 +1,20 @@
 # Architecture
+
+## Document Editing (1.2.0)
+
+Original Layout keeps using native PDF object operations and the existing undo stack. The Text sidebar compares source references with each PDFium text-page inventory. Form invocation paths distinguish reused occurrences. Editing a supported form text show clones each form along the selected path, updates only that invocation, and verifies the resulting text and neighboring positions before creating an undo command. Unsupported shows remain diagnostic regions.
+
+Original Layout confines reflow to a confirmed column when nearby text establishes a gutter. For individual lines in dense layouts, the context menu offers an edit at the original position. Side wrapping processes identifiable adjacent paragraphs as a single undo transaction. Layouts that cross a page break before a remaining paragraph has been identified need Top and bottom wrapping.
+
+Table reconstruction uses line coverage between cell coordinates to recover rectangular merges and recurring text alignments to identify borderless rows. When wrapping stays on one page without moving annotations, the image stores a recovery record of coordinates, line lengths, and a text hash. A later movement verifies the current text and offsets, restores the previous geometry, then applies the chosen wrapping mode at the new position. The recovery record contains no copy of the previous text.
+
+Inline and Top and bottom wrapping also record continuation identifiers, content hashes and annotation offsets. Restoration imports the existing native operators from those continuations and returns the original annotation objects to their source page in one undoable transaction. Edited or reordered continuations and new destinations that point at a continuation block automatic removal.
+
+Recoverable side wrapping keeps its continuation pages separate from the next existing page. In addition to continuation IDs and offsets, it records the replacement line coordinates and a text hash. Recovery reads the current text from those coordinates and reconstructs the original lines. Split link and markup copies are removed after their original annotation is returned to its original geometry.
+
+Document Editing reconstructs supported text-only pages into a continuous Qt text document with styled spans. PDF export writes a separate file through a temporary PDF and atomic replacement. Files containing graphics, annotations, ambiguous same-line regions or unmapped text stay in Original Layout.
+
+Hybrid OCR renders individual image and form regions on mixed pages at a bounded resolution, excludes native text, and keeps recognition cancellable. The existing automatic scope still recognizes pages without native text.
 `n1cepdf/core` is Qt-free (document model, renderer, page ops, atomic save, validation). `n1cepdf/ui` depends on core, never the reverse. pikepdf owns the editable structure; pdfium renders byte snapshots. Workers return plain data tagged with a generation id; only the GUI thread touches widgets.
 
 ## v1.1.0 OCR design

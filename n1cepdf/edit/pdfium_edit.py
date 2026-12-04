@@ -502,6 +502,17 @@ def image_alpha(data: bytes, page_index: int, index: int):
                 bitmap.close()
 
 
+@locked
+def image_fingerprint(data: bytes, page_index: int, index: int) -> str:
+    import hashlib
+
+    with pdfium.PdfDocument(data) as doc:
+        with _open_page(doc, page_index) as (_page, _, objects):
+            if not 0 <= index < len(objects) or objects[index].type != pdfium_c.FPDF_PAGEOBJ_IMAGE:
+                raise EditRefused("The image occurrence has changed.")
+            return hashlib.sha256(bytes(objects[index].get_data(decode_simple=True))).hexdigest()
+
+
 # ---------------------------------------------------------------- grafting
 def _import(dst: pikepdf.Pdf, src: pikepdf.Pdf, obj):
     """copy_foreign needs an indirect object; direct dictionaries are made indirect in their own file first."""
