@@ -8,3 +8,9 @@ dist/
 release/
 *.log
 vendor/tesseract/
+target/
+runtime/
+artifacts/
+*.n1pdf
+dist-rust/
+release-rust/

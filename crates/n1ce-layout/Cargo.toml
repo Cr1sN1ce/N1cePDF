@@ -1,0 +1,11 @@
+[package]
+name = "n1ce-layout"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+n1ce-core = { path = "../n1ce-core" }
+egui = "=0.37.0"
+egui_richedit = "=0.18.1"
