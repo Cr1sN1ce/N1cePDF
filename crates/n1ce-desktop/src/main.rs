@@ -35,6 +35,18 @@ fn main() -> eframe::Result {
             .with_min_inner_size([800.0, 560.0]),
         ..Default::default()
     };
+    // The Windows system OpenGL driver can expose only 1.1 (including CI/RDP).
+    // DX12 can use a compatible hardware adapter or the Windows software adapter.
+    #[cfg(windows)]
+    let options = {
+        let mut options = options;
+        options.renderer = eframe::Renderer::Wgpu;
+        if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup
+        {
+            setup.instance_descriptor.backends = eframe::wgpu::Backends::DX12;
+        }
+        options
+    };
     eframe::run_native(
         "N1cePDF",
         options,

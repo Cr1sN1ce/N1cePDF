@@ -29,6 +29,11 @@ paragraph is presented as a galley whose rows can span multiple pages. Offset ma
 retain correspondence between drawn atoms and model positions, so selection and
 typing can cross both paragraph and page boundaries.
 
+Windows uses WGPU with DirectX 12, allowing hardware adapters or the system WARP
+software adapter. Other platforms retain Glow. The Windows native-window test
+is required in addition to headless checks: a passing editor self-test does not
+establish that a graphics context can be created on a Windows desktop.
+
 `n1ce-layout` calculates line widths around active image exclusion rectangles,
 paragraph settings, page boundaries, rotated image extents and page sections.
 It returns editable galleys, positioned image instances and measured text runs.

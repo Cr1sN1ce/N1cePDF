@@ -23,6 +23,9 @@ rfd = { version = "0.17", default-features = false, features = ["xdg-portal", "p
 arboard = { version = "3", features = ["image-data"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff"] }
 
+[target.'cfg(windows)'.dependencies]
+eframe = { version = "0.37", default-features = false, features = ["wgpu"] }
+
 [dev-dependencies]
 tempfile = "3"
 egui-wgpu = "0.37"
