@@ -43,3 +43,7 @@ Pages operates on the physical source PDF. Its result is saved as a separate PDF
 Both local documents passed a first-page rotation check. Independent parsing compared references, content and stream bytes for 547 other reachable objects in the tagged report and 37 in the assignment. Four and six unchanged pages respectively rendered pixel-identically. This covers physical rotation; tagged paragraph reflow remains a separate open item.
 
 The original navigation panel reads PDFium outlines and File Info shows document metadata. Synthetic coverage includes nested titles, direct destinations and local GoTo actions. The isolated historical Python suite passed 276 tests with 15 skips. No user data or generated private PDF is included here.
+
+## Source form checkboxes
+
+Pages → Form fields reads the original page widgets in a worker. Changing a supported checkbox saves an incremental copy and opens it in a tab. The engine selects the authored appearance names, updates the field value and every sibling widget, and checks the reopened state. Form actions, read-only fields, XFA, calculation order and unsupported widgets are reported locally. Recovery of AcroForms after paragraph reflow, direct text and choice input, and complex field hierarchies remain open. The packaged self-test checks the visible change in PDFium and the saved value. Reference documents and personal profiles remain outside the repository.

@@ -515,3 +515,99 @@ fn rotation_is_incremental_and_refuses_a_signed_document() {
     signed.save_to(&mut bytes).unwrap();
     assert!(edit_physical_page(&bytes, 0, PhysicalPageEdit::RotateClockwise, None).is_err());
 }
+
+#[test]
+fn source_checkbox_round_trip_preserves_appearances_and_readonly_field() {
+    let original = std::fs::read(fixture("checkbox-form.pdf")).unwrap();
+    let fields = page_fields(&original, 0).unwrap();
+    assert_eq!(fields.checkboxes.len(), 1);
+    assert_eq!(fields.restrictions.len(), 1);
+    let consent = &fields.checkboxes[0];
+    assert_eq!(consent.label, "Consent");
+    assert!(!consent.checked);
+    let change = |bytes: &[u8], checked| {
+        edit_physical_page(
+            bytes,
+            0,
+            PhysicalPageEdit::SetCheckbox {
+                widget: consent.widget,
+                checked,
+            },
+            None,
+        )
+        .unwrap()
+    };
+    let checked = change(&original, true);
+    assert!(checked.starts_with(&original));
+    assert!(page_fields(&checked, 0).unwrap().checkboxes[0].checked);
+    let before = render_source_page(&original, 0, 400).unwrap().rgba;
+    assert_ne!(before, render_source_page(&checked, 0, 400).unwrap().rgba);
+    let cleared = change(&checked, false);
+    assert_eq!(before, render_source_page(&cleared, 0, 400).unwrap().rgba);
+    let a = lopdf::Document::load_mem(&original).unwrap();
+    let b = lopdf::Document::load_mem(&checked).unwrap();
+    for (&id, obj) in &a.objects {
+        if id != consent.widget
+            && !obj.as_dict().is_ok_and(|d| {
+                d.get(b"Type")
+                    .and_then(lopdf::Object::as_name)
+                    .is_ok_and(|name| name == b"XRef")
+            })
+        {
+            assert_eq!(
+                obj,
+                b.get_object(id).unwrap(),
+                "unexpected change to {id:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn sibling_widgets_follow_parent_checkbox_value_and_keep_default() {
+    use lopdf::{Object, dictionary};
+    let bytes = std::fs::read(fixture("checkbox-form.pdf")).unwrap();
+    let original = page_fields(&bytes, 0).unwrap().checkboxes[0].widget;
+    let mut doc = lopdf::Document::load_mem(&bytes).unwrap();
+    let page = doc.page_iter().next().unwrap();
+    let mut widget = doc.get_dictionary(original).unwrap().clone();
+    for key in [b"V".as_slice(), b"FT", b"Ff", b"T", b"DV"] {
+        widget.remove(key);
+    }
+    widget.set("Parent", original);
+    let a = doc.add_object(widget.clone());
+    let b = doc.add_object(widget);
+    let children = vec![Object::Reference(a), Object::Reference(b)];
+    doc.set_object(original,dictionary!{
+        "FT"=>"Btn","T"=>Object::string_literal("Shared"),"Kids"=>Object::Array(children.clone()),"V"=>"Off","DV"=>"Off"
+    });
+    doc.get_dictionary_mut(page)
+        .unwrap()
+        .set("Annots", Object::Array(children));
+    let mut source = Vec::new();
+    doc.save_to(&mut source).unwrap();
+    let output = edit_physical_page(
+        &source,
+        0,
+        PhysicalPageEdit::SetCheckbox {
+            widget: b,
+            checked: true,
+        },
+        None,
+    )
+    .unwrap();
+    let fields = page_fields(&output, 0).unwrap();
+    assert_eq!(fields.checkboxes.len(), 2);
+    assert!(fields.checkboxes.iter().all(|f| f.checked));
+    let reopened = lopdf::Document::load_mem(&output).unwrap();
+    assert_eq!(
+        reopened
+            .get_dictionary(original)
+            .unwrap()
+            .get(b"DV")
+            .unwrap()
+            .as_name()
+            .unwrap(),
+        b"Off"
+    );
+}

@@ -43,6 +43,7 @@ pub(crate) enum WorkerResult {
     },
     Exported(PathBuf),
     PhysicalCopy(PathBuf),
+    PageFields(usize, n1ce_pdf::PageFields),
     SourceRendered {
         page: usize,
         image: n1ce_pdf::RenderedPage,
@@ -74,6 +75,7 @@ pub struct N1ceApp {
     pub(crate) busy: String,
     pub(crate) status: String,
     pub(crate) error: Option<String>,
+    pub(crate) fields: Option<(usize, n1ce_pdf::PageFields)>,
     pub(crate) settings_open: bool,
     pub(crate) import_report_open: bool,
     pub(crate) page_settings_open: bool,
@@ -136,6 +138,7 @@ impl N1ceApp {
             busy: String::new(),
             status: "Новый документ. Введите текст или откройте PDF.".into(),
             error,
+            fields: None,
             settings_open: false,
             import_report_open: false,
             page_settings_open: false,
@@ -224,6 +227,7 @@ impl N1ceApp {
                 });
             });
         self.dialogs(&ctx);
+        self.fields_dialog(&ctx);
         if self.worker.is_some() {
             ctx.request_repaint_after(Duration::from_millis(70));
         }
@@ -235,6 +239,7 @@ impl N1ceApp {
             && self.worker.is_none()
             && !self.allow_close
             && !self.close_after_worker
+            && self.fields.is_none()
             && !self.settings_open
             && !self.page_settings_open
             && !self.import_report_open
@@ -810,6 +815,7 @@ impl N1ceApp {
                 self.editor = editor;
                 self.project_path = path;
                 self.textures.clear();
+                self.fields = None;
                 self.selected_image = None;
                 self.source_view = false;
                 self.source_page = 0;
@@ -905,6 +911,7 @@ impl N1ceApp {
                         self.tab = Tab::View;
                     }
                 }
+                WorkerResult::PageFields(page, fields) => self.fields = Some((page, fields)),
                 WorkerResult::PhysicalCopy(path) => {
                     self.workspace_action = Some(PendingAction::OpenResult(path))
                 }

@@ -10,7 +10,7 @@ Python reference: local 1.2.1 checkpoint `23c2cee`. Rust engine: `cdf20ae`.
 | Image placement | `flow_image`, `image_anchors` | Image atoms and exclusion ranges, image context menu | Yes / yes / yes | Shared history and layout tests | Partial |
 | Links | `flow_annotations` | Imported URI ranges and exported annotations | Range edits / supported URIs / yes | Ordinary and tagged link fixtures | Partial |
 | Tables | `structured_text`, tagged table reflow | Ruled-grid import, Insert → Table, shared layout and editable PDF export | Yes / project + PDF / yes | Merged cells and tall row PDF round trip | Partial |
-| Forms | Form controller | Source comparison and import review | — | Fixtures detect omitted content | Missing |
+| Forms | Form controller | Pages → Form fields; view and fill checkboxes in a physical PDF | separate copy / incremental / yes | checked/cleared pixels, protected and shared widgets, packaged self-test | Partial |
 | OCR | `n1cepdf/ocr` | Local Tesseract via Open PDF import | Editable output / yes / yes | TSV fixture and bundled runtime smoke | Partial |
 | Local preferences | `n1cepdf/services` and UI | Core settings and desktop settings dialog | — / persisted / yes | Profile persistence test | Partial |
 

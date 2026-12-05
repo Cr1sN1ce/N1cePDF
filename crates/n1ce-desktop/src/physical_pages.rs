@@ -19,6 +19,9 @@ impl N1ceApp {
             "Исходная страница {} · результат в новом PDF",
             self.source_page + 1
         ));
+        if ui.button("Поля формы…").clicked() {
+            self.inspect_fields();
+        }
         for (label, edit) in [
             ("Повернуть на 90°", PhysicalPageEdit::RotateClockwise),
             ("Пустая после", PhysicalPageEdit::InsertBlankAfter),
@@ -32,6 +35,69 @@ impl N1ceApp {
             if ui.button(label).clicked() {
                 self.page_copy_dialog(edit);
             }
+        }
+    }
+
+    fn inspect_fields(&mut self) {
+        let Some(source) = self.editor.document.source_pdf.clone() else {
+            return;
+        };
+        if self.worker.is_some() {
+            return;
+        }
+        let page = self.source_page;
+        let (tx, rx) = mpsc::channel();
+        self.worker = Some(rx);
+        self.busy = "Чтение полей формы…".into();
+        std::thread::spawn(move || {
+            let result = match n1ce_pdf::page_fields(&source, page) {
+                Ok(fields) => WorkerResult::PageFields(page, fields),
+                Err(e) => WorkerResult::Failed(format!("Страница {}: {e}", page + 1)),
+            };
+            let _ = tx.send(result);
+        });
+    }
+
+    pub(crate) fn fields_dialog(&mut self, ctx: &egui::Context) {
+        let Some((page, fields)) = &self.fields else {
+            return;
+        };
+        let page = *page;
+        let mut open = true;
+        let mut edit = None;
+        egui::Window::new(format!("Поля формы · страница {}", page + 1))
+            .open(&mut open)
+            .vscroll(true)
+            .show(ctx, |ui| {
+                if fields.checkboxes.is_empty() && fields.restrictions.is_empty() {
+                    ui.label("На этой странице нет полей формы.");
+                }
+                if !fields.checkboxes.is_empty() {
+                    ui.label("Выберите флажок и сохраните изменённую копию PDF.");
+                }
+                for f in &fields.checkboxes {
+                    let mut value = f.checked;
+                    if ui
+                        .push_id(f.widget, |ui| ui.checkbox(&mut value, &f.label))
+                        .inner
+                        .changed()
+                    {
+                        edit = Some(PhysicalPageEdit::SetCheckbox {
+                            widget: f.widget,
+                            checked: value,
+                        });
+                    }
+                }
+                for message in &fields.restrictions {
+                    ui.label(message);
+                }
+            });
+        if !open {
+            self.fields = None;
+        }
+        if let Some(edit) = edit {
+            self.source_page = page;
+            self.page_copy_dialog(edit);
         }
     }
 
@@ -53,9 +119,14 @@ impl N1ceApp {
             .and_then(|p| p.file_stem())
             .unwrap_or_default()
             .to_string_lossy();
+        let suffix = if matches!(edit, PhysicalPageEdit::SetCheckbox { .. }) {
+            "form"
+        } else {
+            "pages"
+        };
         let Some(mut output) = rfd::FileDialog::new()
             .set_title("Сохранить результат операции с исходным PDF")
-            .set_file_name(format!("{name}-pages.pdf"))
+            .set_file_name(format!("{name}-{suffix}.pdf"))
             .add_filter("PDF", &["pdf"])
             .save_file()
         else {

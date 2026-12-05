@@ -5,6 +5,7 @@ use std::collections::HashSet;
 
 #[derive(Clone, Copy, Debug)]
 pub enum PhysicalPageEdit {
+    SetCheckbox { widget: ObjectId, checked: bool },
     RotateClockwise,
     InsertBlankAfter,
     Duplicate,
@@ -160,6 +161,9 @@ pub fn edit_physical_page(
     let id = *pages
         .get(page)
         .ok_or_else(|| invalid("Selected page no longer exists"))?;
+    if let PhysicalPageEdit::SetCheckbox { widget, checked } = edit {
+        return crate::checkboxes::fill(bytes, doc, id, widget, checked);
+    }
     let root = doc.catalog()?.get(b"Pages")?.as_reference()?;
     if matches!(edit, PhysicalPageEdit::RotateClockwise) {
         let old = lookup(&doc, id, b"Rotate")?
@@ -194,7 +198,9 @@ pub fn edit_physical_page(
         materialize_pages(&mut doc, &pages, root)?;
         let mut removed = Vec::new();
         match edit {
-            PhysicalPageEdit::RotateClockwise => unreachable!(),
+            PhysicalPageEdit::RotateClockwise | PhysicalPageEdit::SetCheckbox { .. } => {
+                unreachable!()
+            }
             PhysicalPageEdit::InsertBlankAfter => {
                 let mut d =
                     dictionary! {"Type"=>"Page","Parent"=>root,"Resources"=>Dictionary::new()};

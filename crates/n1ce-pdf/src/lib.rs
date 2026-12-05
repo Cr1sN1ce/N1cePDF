@@ -58,5 +58,7 @@ pub(crate) const PROJECT_MAGIC: &[u8] = b"N1CEPDF-EDITABLE-1\n";
 
 pub(crate) const PROJECT_TABLE_MAGIC: &[u8] = b"N1CEPDF-EDITABLE-2\n";
 
+mod checkboxes;
+pub use checkboxes::{PageFields, SourceCheckbox, page_fields};
 mod pages;
 pub use pages::{PhysicalPageEdit, edit_physical_page};

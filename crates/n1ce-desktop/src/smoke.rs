@@ -65,6 +65,34 @@ fn run(directory: &Path) -> Result<serde_json::Value> {
         languages.iter().any(|language| language == "eng"),
         "English OCR data is missing"
     );
+    let checkbox_source = include_bytes!("../../n1ce-pdf/tests/fixtures/checkbox-form.pdf");
+    let fields = n1ce_pdf::page_fields(checkbox_source, 0)?;
+    ensure!(
+        fields.checkboxes.len() == 1 && fields.restrictions.len() == 1,
+        "Checkbox/read-only inventory"
+    );
+    let filled = n1ce_pdf::edit_physical_page(
+        checkbox_source,
+        0,
+        n1ce_pdf::PhysicalPageEdit::SetCheckbox {
+            widget: fields.checkboxes[0].widget,
+            checked: true,
+        },
+        None,
+    )?;
+    let filled_file = directory.join("checkbox-filled.pdf");
+    n1ce_core::atomic_write(&filled_file, &filled)?;
+    let reopened = std::fs::read(filled_file)?;
+    ensure!(
+        n1ce_pdf::page_fields(&reopened, 0)?.checkboxes[0].checked
+            && reopened.starts_with(checkbox_source),
+        "Checkbox incremental round trip"
+    );
+    ensure!(
+        n1ce_pdf::render_source_page(checkbox_source, 0, 400)?.rgba
+            != n1ce_pdf::render_source_page(&reopened, 0, 400)?.rgba,
+        "Checked widget did not render"
+    );
     let ctx = egui::Context::default();
     let mut app = N1ceApp::new(&ctx, None);
     let mut document = Document::with_text(&format!(
@@ -224,6 +252,7 @@ fn run(directory: &Path) -> Result<serde_json::Value> {
         "version": env!("CARGO_PKG_VERSION"),
         "platform": std::env::consts::OS,
         "ocr_languages": languages,
+        "source_checkbox_round_trip": "passed",
         "checks": [
             "packaged PDFium load", "Tesseract and English language data",
             "real egui cross-paragraph text input", "unified undo and redo",
