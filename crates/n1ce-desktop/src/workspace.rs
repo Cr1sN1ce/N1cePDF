@@ -433,6 +433,9 @@ impl Workspace {
                         plan.pages.len()
                     ));
                 }
+                for (k, v) in &t.app.source_info.properties {
+                    ui.label(format!("{k}: {v}"));
+                }
                 ui.label(if t.app.editor.is_dirty() {
                     "Есть несохранённые изменения"
                 } else {
@@ -470,6 +473,19 @@ impl Workspace {
                 ctx.request_repaint_after(std::time::Duration::from_millis(70));
             }
         }
+        if self.closing.is_empty()
+            && let Some((i, path)) =
+                self.tabs
+                    .iter()
+                    .enumerate()
+                    .find_map(|(i, t)| match &t.app.workspace_action {
+                        Some(PendingAction::OpenResult(path)) => Some((i, path.clone())),
+                        _ => None,
+                    })
+        {
+            self.tabs[i].app.workspace_action = None;
+            self.open(&ctx, path);
+        }
         if !self.closing.is_empty() {
             self.closing_dialog(&ctx);
             return;
@@ -505,6 +521,7 @@ impl Workspace {
             match t.app.workspace_action.take() {
                 Some(PendingAction::New) => self.add(&ctx, None),
                 Some(PendingAction::OpenDialog) => self.browse(&ctx),
+                Some(PendingAction::OpenResult(path)) => self.open(&ctx, path),
                 Some(PendingAction::FileMenu) => self.file = Some(FilePage::Home),
                 Some(PendingAction::Quit) => {
                     self.close_tabs(self.tabs.iter().map(|t| t.id).collect(), true)
@@ -538,6 +555,7 @@ pub fn verify_workspace(output: &Path, paths: Vec<PathBuf>) -> anyhow::Result<()
         };
         ctx.run_ui(input, |ui| ws.show(ui)).textures_delta.clear();
     };
+    std::fs::create_dir_all(output)?;
     let mut reports = Vec::new();
     for path in &paths {
         ws.open(&ctx, path.clone());
@@ -632,6 +650,45 @@ pub fn verify_workspace(output: &Path, paths: Vec<PathBuf>) -> anyhow::Result<()
         );
         reports.push(serde_json::json!({"pages_rendered":pages,"tables":app.editor.document.tables.len(),
             "source_families":fonts,"traversal_ms":started.elapsed().as_millis(),"tab_undo":"passed"}));
+        let copy = output.join(format!("physical-{}.pdf", reports.len()));
+        app.source_page = 0;
+        app.save_physical_copy(
+            n1ce_pdf::PhysicalPageEdit::RotateClockwise,
+            None,
+            copy.clone(),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(50);
+        loop {
+            frame(&mut ws);
+            let tab = &ws.tabs[ws.active];
+            ensure!(
+                tab.app.error.is_none(),
+                "Source page operation failed: {:?}",
+                tab.app.error
+            );
+            if tab.path.as_ref() == Some(&copy) && tab.app.editor.document.source_pdf.is_some() {
+                break;
+            }
+            ensure!(
+                std::time::Instant::now() < deadline,
+                "Saved page copy did not reopen"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        ensure!(
+            ws.tabs[ws.active].app.editor.document.source_pages.len() == pages,
+            "Physical copy lost pages"
+        );
+        let id = ws.tabs[ws.active].id;
+        ws.close_tabs(vec![id], false);
+        while !ws.closing.is_empty() {
+            frame(&mut ws);
+            ensure!(
+                std::time::Instant::now() < deadline,
+                "Could not close verified copy"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
     std::fs::create_dir_all(output)?;
     std::fs::write(

@@ -381,3 +381,137 @@ fn table_merge_spans_pages_and_roundtrips_editable_cells() {
     assert_eq!(reopened.tables[0].cells[0].row_span, 2);
     assert_editable_content_equal(&reopened, &document);
 }
+
+#[test]
+fn original_page_tree_operations_reopen_with_physical_text_in_order() {
+    use PhysicalPageEdit::*;
+    let initial = std::fs::read(fixture("landscape-two-pages.pdf")).unwrap();
+    let transform = |bytes: &[u8], n, e| edit_physical_page(bytes, n, e, None).unwrap();
+    let moved = transform(&initial, 1, MoveEarlier);
+    let per_page = |bytes: &[u8]| with_pdfium_for_pages(bytes).unwrap();
+    fn with_pdfium_for_pages(bytes: &[u8]) -> crate::Result<Vec<String>> {
+        crate::runtime::with_pdfium(|pdfium| {
+            let pdf = pdfium.load_pdf_from_byte_slice(bytes, None)?;
+            pdf.pages().iter().map(|p| Ok(p.text()?.all())).collect()
+        })
+    }
+    let pages = per_page(&initial);
+    assert_eq!(per_page(&moved), vec![pages[1].clone(), pages[0].clone()]);
+    let dup = transform(&moved, 0, Duplicate);
+    assert_eq!(
+        per_page(&dup),
+        vec![pages[1].clone(), pages[1].clone(), pages[0].clone()]
+    );
+    let blank = transform(&dup, 1, InsertBlankAfter);
+    assert_eq!(per_page(&blank)[2], "");
+    let extracted = transform(&blank, 3, Extract);
+    assert_eq!(per_page(&extracted), vec![pages[0].clone()]);
+    assert!(edit_physical_page(&extracted, 0, Delete, None).is_err());
+    assert_eq!(per_page(&transform(&blank, 2, Delete)), per_page(&dup));
+    let source = lopdf::Document::load_mem(&initial).unwrap();
+    let rotated = lopdf::Document::load_mem(&transform(&initial, 0, RotateClockwise)).unwrap();
+    assert_eq!(source.get_pages(), rotated.get_pages());
+    let id = rotated.get_pages()[&1];
+    assert_eq!(
+        rotated
+            .get_dictionary(id)
+            .unwrap()
+            .get(b"Rotate")
+            .unwrap()
+            .as_i64()
+            .unwrap(),
+        90
+    );
+}
+
+#[test]
+fn tagged_link_survives_rotation_and_blank_page_insertion() {
+    let initial = std::fs::read(fixture("tagged-link-no-signature.pdf")).unwrap();
+    let baseline = lopdf::Document::load_mem(&initial).unwrap();
+    let page = baseline.get_pages()[&1];
+    let annots = baseline
+        .get_dictionary(page)
+        .unwrap()
+        .get(b"Annots")
+        .unwrap()
+        .clone();
+    let tagged = edit_physical_page(&initial, 0, PhysicalPageEdit::RotateClockwise, None).unwrap();
+    let inserted =
+        edit_physical_page(&tagged, 0, PhysicalPageEdit::InsertBlankAfter, None).unwrap();
+    let after = lopdf::Document::load_mem(&inserted).unwrap();
+    assert_eq!(after.get_pages()[&1], page);
+    assert_eq!(
+        after.get_dictionary(page).unwrap().get(b"Annots").unwrap(),
+        &annots
+    );
+    for a in annots.as_array().unwrap() {
+        let id = a.as_reference().unwrap();
+        assert_eq!(
+            baseline.get_object(id).unwrap(),
+            after.get_object(id).unwrap()
+        );
+    }
+    assert_eq!(
+        inspect_pdf(&initial).unwrap().links,
+        inspect_pdf(&inserted).unwrap().links
+    );
+}
+
+#[test]
+fn inserting_pdf_keeps_resources_and_page_text() {
+    let bytes = std::fs::read(fixture("landscape-two-pages.pdf")).unwrap();
+    // Use a minimal secondary catalog; global outlines or form resources require a catalog merge.
+    let mut second = lopdf::Document::load_mem(&bytes).unwrap();
+    let pages = second.catalog().unwrap().get(b"Pages").unwrap().clone();
+    *second.catalog_mut().unwrap() = lopdf::dictionary! {"Type"=>"Catalog","Pages"=>pages};
+    let mut src = Vec::new();
+    second.save_to(&mut src).unwrap();
+    let joined =
+        edit_physical_page(&bytes, 0, PhysicalPageEdit::InsertPdfAfter, Some(&src)).unwrap();
+    assert_eq!(inspect_pdf(&joined).unwrap().pages, 4);
+    let text = extract_pdf_text(&joined).unwrap();
+    assert_eq!(text.matches("First source page").count(), 2);
+    assert_eq!(text.matches("Second source page").count(), 2);
+}
+
+#[test]
+fn outline_navigation_preserves_nested_duplicate_titles_and_local_actions() {
+    use lopdf::{Object, dictionary};
+    let mut doc = lopdf::Document::load(fixture("landscape-two-pages.pdf")).unwrap();
+    let pages = doc.get_pages();
+    let root = doc.new_object_id();
+    let a = doc.new_object_id();
+    let child = doc.new_object_id();
+    doc.objects.insert(
+        root,
+        dictionary! {"Type"=>"Outlines","First"=>a,"Last"=>a,"Count"=>2}.into(),
+    );
+    doc.objects.insert(a,dictionary!{"Title"=>Object::string_literal("Topic"),"Parent"=>root,"First"=>child,"Last"=>child,"Count"=>1,
+        "Dest"=>vec![Object::Reference(pages[&1]),Object::Name(b"Fit".to_vec())]}.into());
+    doc.objects.insert(child,dictionary!{"Title"=>Object::string_literal("Topic"),"Parent"=>a,
+        "A"=>dictionary!{"S"=>"GoTo","D"=>vec![Object::Reference(pages[&2]),Object::Name(b"Fit".to_vec())]}}.into());
+    doc.catalog_mut().unwrap().set("Outlines", root);
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).unwrap();
+    let info = source_info(&bytes).unwrap();
+    assert_eq!(
+        info.bookmarks,
+        vec![(0, "Topic".into(), Some(0)), (1, "Topic".into(), Some(1))]
+    );
+}
+
+#[test]
+fn rotation_is_incremental_and_refuses_a_signed_document() {
+    let initial = std::fs::read(fixture("landscape-two-pages.pdf")).unwrap();
+    let result = edit_physical_page(&initial, 1, PhysicalPageEdit::RotateClockwise, None).unwrap();
+    assert!(result.starts_with(&initial));
+    let mut signed = lopdf::Document::load_mem(&initial).unwrap();
+    let id=signed.add_object(lopdf::dictionary!{"Type"=>"Sig","ByteRange"=>vec![0.into(),1.into(),2.into(),3.into()],"Contents"=>lopdf::Object::string_literal("signature")});
+    signed
+        .catalog_mut()
+        .unwrap()
+        .set("Perms", lopdf::dictionary! {"DocMDP"=>id});
+    let mut bytes = Vec::new();
+    signed.save_to(&mut bytes).unwrap();
+    assert!(edit_physical_page(&bytes, 0, PhysicalPageEdit::RotateClockwise, None).is_err());
+}

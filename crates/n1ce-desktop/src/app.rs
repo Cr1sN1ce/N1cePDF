@@ -21,6 +21,7 @@ pub(crate) enum Tab {
     Home,
     Insert,
     Layout,
+    Pages,
     View,
 }
 
@@ -29,16 +30,19 @@ pub(crate) enum PendingAction {
     New,
     OpenDialog,
     FileMenu,
+    OpenResult(PathBuf),
     Quit,
 }
 
 pub(crate) enum WorkerResult {
     Opened {
         document: Box<Document>,
+        source_info: std::result::Result<n1ce_pdf::SourceInfo, String>,
         path: PathBuf,
         project: bool,
     },
     Exported(PathBuf),
+    PhysicalCopy(PathBuf),
     SourceRendered {
         page: usize,
         image: n1ce_pdf::RenderedPage,
@@ -58,6 +62,8 @@ pub struct N1ceApp {
     pub(crate) layout_dirty: bool,
     pub(crate) textures: HashMap<String, (Arc<ImageAsset>, egui::TextureHandle)>,
     pub(crate) project_path: Option<PathBuf>,
+    pub(crate) input_path: Option<PathBuf>,
+    pub(crate) source_info: n1ce_pdf::SourceInfo,
     pub(crate) selected_image: Option<u64>,
     pub(crate) image_edit_group: Option<u64>,
     pub(crate) preserve_aspect: bool,
@@ -118,6 +124,8 @@ impl N1ceApp {
             layout_dirty: true,
             textures: HashMap::new(),
             project_path: None,
+            input_path: None,
+            source_info: Default::default(),
             selected_image: None,
             image_edit_group: None,
             preserve_aspect: true,
@@ -251,6 +259,7 @@ impl N1ceApp {
                 (Tab::Home, "Главная"),
                 (Tab::Insert, "Вставка"),
                 (Tab::Layout, "Макет"),
+                (Tab::Pages, "Страницы"),
                 (Tab::View, "Вид"),
             ] {
                 if ui.selectable_label(self.tab == tab, label).clicked() {
@@ -265,168 +274,175 @@ impl N1ceApp {
             });
         });
         ui.separator();
-        ui.add_enabled_ui(!self.source_view || self.tab == Tab::View, |ui| {
-            ui.horizontal_wrapped(|ui| match self.tab {
-                Tab::Home => self.home_toolbar(ui),
-                Tab::Insert => {
-                    ui.menu_button("Таблица", |ui| {
-                        for (rows, cols) in [(2, 2), (3, 3), (4, 3), (5, 4)] {
-                            if ui.button(format!("{rows} × {cols}")).clicked() {
-                                self.sync_selection();
-                                let at = self.editor.selection.focus;
-                                let result =
-                                    self.editor.transact("Вставить таблицу", |doc| {
-                                        doc.insert_table(at, rows, cols)
-                                    });
-                                self.finish_table_change(result);
-                                ui.close();
-                            }
-                        }
-                        let id = self.editor.selection.focus.paragraph;
-                        if self.editor.document.table_for(id).is_some() {
-                            use n1ce_core::{TableAxis, TableEdit};
-                            for (label, axis, edit) in [
-                                (
-                                    "Вставить строку ниже",
-                                    TableAxis::Row,
-                                    TableEdit::InsertAfter,
-                                ),
-                                (
-                                    "Вставить столбец справа",
-                                    TableAxis::Column,
-                                    TableEdit::InsertAfter,
-                                ),
-                                ("Удалить строку", TableAxis::Row, TableEdit::Delete),
-                                ("Удалить столбец", TableAxis::Column, TableEdit::Delete),
-                            ] {
-                                if ui.button(label).clicked() {
+        ui.add_enabled_ui(
+            !self.source_view || matches!(self.tab, Tab::View | Tab::Pages),
+            |ui| {
+                ui.horizontal_wrapped(|ui| match self.tab {
+                    Tab::Home => self.home_toolbar(ui),
+                    Tab::Insert => {
+                        ui.menu_button("Таблица", |ui| {
+                            for (rows, cols) in [(2, 2), (3, 3), (4, 3), (5, 4)] {
+                                if ui.button(format!("{rows} × {cols}")).clicked() {
+                                    self.sync_selection();
+                                    let at = self.editor.selection.focus;
                                     let result = self
                                         .editor
-                                        .transact(label, |doc| doc.edit_table_axis(id, axis, edit));
+                                        .transact("Вставить таблицу", |doc| {
+                                            doc.insert_table(at, rows, cols)
+                                        });
                                     self.finish_table_change(result);
                                     ui.close();
                                 }
                             }
-                        }
-                        if ui.button("Разделить объединённую ячейку").clicked()
-                        {
-                            self.sync_selection();
                             let id = self.editor.selection.focus.paragraph;
-                            let result =
-                                self.editor.transact("Разделить ячейку", |doc| {
-                                    doc.split_table_cell(id)
-                                });
-                            self.finish_table_change(result);
-                            ui.close();
+                            if self.editor.document.table_for(id).is_some() {
+                                use n1ce_core::{TableAxis, TableEdit};
+                                for (label, axis, edit) in [
+                                    (
+                                        "Вставить строку ниже",
+                                        TableAxis::Row,
+                                        TableEdit::InsertAfter,
+                                    ),
+                                    (
+                                        "Вставить столбец справа",
+                                        TableAxis::Column,
+                                        TableEdit::InsertAfter,
+                                    ),
+                                    ("Удалить строку", TableAxis::Row, TableEdit::Delete),
+                                    ("Удалить столбец", TableAxis::Column, TableEdit::Delete),
+                                ] {
+                                    if ui.button(label).clicked() {
+                                        let result = self.editor.transact(label, |doc| {
+                                            doc.edit_table_axis(id, axis, edit)
+                                        });
+                                        self.finish_table_change(result);
+                                        ui.close();
+                                    }
+                                }
+                            }
+                            if ui.button("Разделить объединённую ячейку").clicked()
+                            {
+                                self.sync_selection();
+                                let id = self.editor.selection.focus.paragraph;
+                                let result =
+                                    self.editor.transact("Разделить ячейку", |doc| {
+                                        doc.split_table_cell(id)
+                                    });
+                                self.finish_table_change(result);
+                                ui.close();
+                            }
+                            if ui.button("Объединить выбранные ячейки").clicked()
+                            {
+                                self.sync_selection();
+                                let selection = self.editor.selection;
+                                let result = self.editor.transact(
+                                    "Объединить ячейки",
+                                    |doc| {
+                                        doc.merge_table_cells(
+                                            selection.anchor.paragraph,
+                                            selection.focus.paragraph,
+                                        )
+                                    },
+                                );
+                                self.finish_table_change(result);
+                                ui.close();
+                            }
+                        });
+                        if ui.button("Изображение из файла").clicked() {
+                            self.insert_image_dialog();
                         }
-                        if ui.button("Объединить выбранные ячейки").clicked()
+                        if ui
+                            .button("Изображение из буфера")
+                            .on_hover_text("Ctrl+Shift+V")
+                            .clicked()
                         {
-                            self.sync_selection();
-                            let selection = self.editor.selection;
-                            let result =
-                                self.editor.transact("Объединить ячейки", |doc| {
-                                    doc.merge_table_cells(
-                                        selection.anchor.paragraph,
-                                        selection.focus.paragraph,
-                                    )
-                                });
-                            self.finish_table_change(result);
-                            ui.close();
+                            self.paste_image();
                         }
-                    });
-                    if ui.button("Изображение из файла").clicked() {
-                        self.insert_image_dialog();
+                        ui.separator();
+                        if ui.button("Разрыв страницы").clicked() {
+                            self.insert_page_break();
+                        }
+                        ui.label(
+                            RichText::new("Изображение вставляется в позицию курсора")
+                                .small()
+                                .weak(),
+                        );
                     }
-                    if ui
-                        .button("Изображение из буфера")
-                        .on_hover_text("Ctrl+Shift+V")
-                        .clicked()
-                    {
-                        self.paste_image();
-                    }
-                    ui.separator();
-                    if ui.button("Разрыв страницы").clicked() {
-                        self.insert_page_break();
-                    }
-                    ui.label(
-                        RichText::new("Изображение вставляется в позицию курсора")
-                            .small()
-                            .weak(),
-                    );
-                }
-                Tab::Layout => {
-                    if ui.button("Размер страницы и поля").clicked() {
-                        self.page_draft = self.editor.document.page.clone();
-                        self.page_settings_open = true;
-                    }
-                    let selected = self
-                        .editor
-                        .document
-                        .paragraph(self.editor.selection.focus.paragraph)
-                        .map(|p| p.style.line_height)
-                        .unwrap_or(1.25);
-                    let mut height = selected;
-                    ui.label("Интервал");
-                    if ui
-                        .add(
-                            egui::DragValue::new(&mut height)
-                                .range(0.8..=4.0)
-                                .speed(0.05),
-                        )
-                        .changed()
-                    {
-                        self.set_line_height(height);
-                    }
-                    ui.separator();
-                    if ui.button("Отчёт об импорте").clicked() {
-                        self.import_report_open = true;
-                    }
-                }
-                Tab::View => {
-                    ui.toggle_value(&mut self.navigation.open, "Навигация");
-                    if ui
-                        .selectable_label(!self.source_view, "Редактирование")
-                        .clicked()
-                    {
-                        self.enter_editing();
-                    }
-                    if ui
-                        .add_enabled(
-                            self.editor.document.source_pdf.is_some(),
-                            egui::Button::new("Исходный PDF").selected(self.source_view),
-                        )
-                        .clicked()
-                    {
-                        self.source_view = true;
-                        if self.source_texture.is_none() {
-                            self.render_source();
+                    Tab::Layout => {
+                        if ui.button("Размер страницы и поля").clicked() {
+                            self.page_draft = self.editor.document.page.clone();
+                            self.page_settings_open = true;
+                        }
+                        let selected = self
+                            .editor
+                            .document
+                            .paragraph(self.editor.selection.focus.paragraph)
+                            .map(|p| p.style.line_height)
+                            .unwrap_or(1.25);
+                        let mut height = selected;
+                        ui.label("Интервал");
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut height)
+                                    .range(0.8..=4.0)
+                                    .speed(0.05),
+                            )
+                            .changed()
+                        {
+                            self.set_line_height(height);
+                        }
+                        ui.separator();
+                        if ui.button("Отчёт об импорте").clicked() {
+                            self.import_report_open = true;
                         }
                     }
-                    ui.separator();
-                    ui.checkbox(&mut self.settings.show_pages, "Границы страниц");
-                    ui.label("Масштаб");
-                    let mut zoom = self.settings.zoom * 100.0;
-                    if ui
-                        .add(
-                            egui::Slider::new(&mut zoom, 60.0..=200.0)
-                                .suffix("%")
-                                .step_by(10.0),
-                        )
-                        .changed()
-                    {
-                        self.settings.zoom = zoom / 100.0;
-                        ui.ctx().set_zoom_factor(self.settings.zoom);
+                    Tab::Pages => self.physical_pages_toolbar(ui),
+                    Tab::View => {
+                        ui.toggle_value(&mut self.navigation.open, "Навигация");
+                        if ui
+                            .selectable_label(!self.source_view, "Редактирование")
+                            .clicked()
+                        {
+                            self.enter_editing();
+                        }
+                        if ui
+                            .add_enabled(
+                                self.editor.document.source_pdf.is_some(),
+                                egui::Button::new("Исходный PDF").selected(self.source_view),
+                            )
+                            .clicked()
+                        {
+                            self.source_view = true;
+                            if self.source_texture.is_none() {
+                                self.render_source();
+                            }
+                        }
+                        ui.separator();
+                        ui.checkbox(&mut self.settings.show_pages, "Границы страниц");
+                        ui.label("Масштаб");
+                        let mut zoom = self.settings.zoom * 100.0;
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut zoom, 60.0..=200.0)
+                                    .suffix("%")
+                                    .step_by(10.0),
+                            )
+                            .changed()
+                        {
+                            self.settings.zoom = zoom / 100.0;
+                            ui.ctx().set_zoom_factor(self.settings.zoom);
+                        }
+                        if ui.button("100%").clicked() {
+                            self.settings.zoom = 1.0;
+                            ui.ctx().set_zoom_factor(1.0);
+                        }
+                        if ui.button("Отчёт об импорте").clicked() {
+                            self.import_report_open = true;
+                        }
                     }
-                    if ui.button("100%").clicked() {
-                        self.settings.zoom = 1.0;
-                        ui.ctx().set_zoom_factor(1.0);
-                    }
-                    if ui.button("Отчёт об импорте").clicked() {
-                        self.import_report_open = true;
-                    }
-                }
-            })
-        });
+                })
+            },
+        );
         ui.add_space(3.0);
     }
 
@@ -760,6 +776,7 @@ impl N1ceApp {
 
     pub(crate) fn perform(&mut self, action: PendingAction, ctx: &egui::Context) {
         match action {
+            PendingAction::OpenResult(path) => self.start_open(path),
             PendingAction::FileMenu => self.workspace_action = Some(PendingAction::FileMenu),
             PendingAction::New => {
                 let document = Document {
@@ -841,6 +858,10 @@ impl N1ceApp {
             };
             let result = match result {
                 Ok(document) => WorkerResult::Opened {
+                    source_info: document.source_pdf.as_ref().map_or_else(
+                        || Ok(Default::default()),
+                        |pdf| n1ce_pdf::source_info(pdf).map_err(|e| e.to_string()),
+                    ),
                     document: Box::new(document),
                     path,
                     project,
@@ -865,9 +886,15 @@ impl N1ceApp {
             match result {
                 WorkerResult::Opened {
                     document,
+                    source_info,
                     path,
                     project,
                 } => {
+                    self.source_info = source_info.unwrap_or_else(|e| n1ce_pdf::SourceInfo {
+                        properties: vec![("PDF".into(), e)],
+                        ..Default::default()
+                    });
+                    self.input_path = Some(path.clone());
                     self.settings.remember(path.clone());
                     let _ = self.settings.save();
                     self.replace_document(*document, project.then_some(path));
@@ -877,6 +904,9 @@ impl N1ceApp {
                         self.import_report_open = false;
                         self.tab = Tab::View;
                     }
+                }
+                WorkerResult::PhysicalCopy(path) => {
+                    self.workspace_action = Some(PendingAction::OpenResult(path))
                 }
                 WorkerResult::Exported(path) => {
                     self.status = format!("PDF экспортирован: {}", path.display())

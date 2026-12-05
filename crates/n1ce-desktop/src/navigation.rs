@@ -6,6 +6,7 @@ use n1ce_core::{Command, Document, Position, Selection};
 pub(crate) struct Navigation {
     pub open: bool,
     section: usize,
+    collapsed: std::collections::HashSet<usize>,
     query: String,
     replacement: String,
     pub page: Option<usize>,
@@ -51,8 +52,11 @@ fn matches(document: &Document, query: &str) -> Vec<(Selection, String)> {
 
 impl N1ceApp {
     pub(crate) fn navigation(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            for (i, label) in ["Страницы", "Поиск", "Текст"].iter().enumerate() {
+        ui.horizontal_wrapped(|ui| {
+            for (i, label) in ["Страницы", "Поиск", "Текст", "Закладки"]
+                .iter()
+                .enumerate()
+            {
                 ui.selectable_value(&mut self.navigation.section, i, *label);
             }
         });
@@ -109,6 +113,48 @@ impl N1ceApp {
                                 self.navigation.paragraph = Some(range.focus.paragraph);
                             }
                         }
+                    }
+                });
+            }
+            3 => {
+                if self.source_info.bookmarks.is_empty() {
+                    ui.label("В исходном PDF нет закладок.");
+                }
+                let mut skip_until = None;
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    for (i, (depth, title, page)) in self.source_info.bookmarks.iter().enumerate() {
+                        if skip_until.is_some_and(|n| *depth > n) {
+                            continue;
+                        }
+                        skip_until = None;
+                        ui.horizontal(|ui| {
+                            ui.add_space((*depth).min(12) as f32 * 10.);
+                            let children = self
+                                .source_info
+                                .bookmarks
+                                .get(i + 1)
+                                .is_some_and(|(d, _, _)| d > depth);
+                            if children {
+                                let folded = self.navigation.collapsed.contains(&i);
+                                if ui.small_button(if folded { "▸" } else { "▾" }).clicked() {
+                                    if folded {
+                                        self.navigation.collapsed.remove(&i);
+                                    } else {
+                                        self.navigation.collapsed.insert(i);
+                                    }
+                                }
+                                if self.navigation.collapsed.contains(&i) {
+                                    skip_until = Some(*depth);
+                                }
+                            }
+                            if ui
+                                .add_enabled(page.is_some(), egui::Button::new(title))
+                                .clicked()
+                            {
+                                self.source_view = true;
+                                self.navigation.page = *page;
+                            }
+                        });
                     }
                 });
             }

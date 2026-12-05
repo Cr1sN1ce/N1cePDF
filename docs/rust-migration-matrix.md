@@ -33,7 +33,7 @@ Source: MainWindow._make_actions, MainWindow._make_menus and edit_tools.TOOLS at
 | Delete Selected | `n1cepdf/ui/main_window.py` · `self.delete_selected` | document_canvas, image context and Escape | — | Pending comparison | Partial |
 | Cancel Operation | `n1cepdf/ui/main_window.py` · `self.cancel_edit` | document_canvas, image context and Escape | — | Pending comparison | Partial |
 | Select All | `n1cepdf/ui/main_window.py` · `self.select_all` | RichEdit / EditorModel / Home | yes / project + PDF / yes | desktop tests + packaged self-test | Partial |
-| Document Text | `n1cepdf/ui/main_window.py` · `show_document_text(` | N1ceApp::navigation / View | — | Unicode match offsets; bookmark and thumbnail parity pending | Partial |
+| Document Text | `n1cepdf/ui/main_window.py` · `show_document_text(` | N1ceApp::navigation / View | — | Unicode offsets; nested bookmarks, local actions; thumbnail sidebar incomplete | Partial |
 | Continuous Editing… | `n1cepdf/ui/main_window.py` · `self.edit_document` | RichEdit / EditorModel / Home | yes / project + PDF / yes | desktop tests + packaged self-test | Partial |
 | Properties Panel | `n1cepdf/ui/main_window.py` · `self.toggle_properties` | image_panel / selected image | — | Pending comparison | Partial |
 | Zoom In | `n1cepdf/ui/main_window.py` · `view.zoom_by(1.25` | source_canvas / Original PDF | — | page rendering and native window; shortcut comparison incomplete | Partial |
@@ -41,15 +41,15 @@ Source: MainWindow._make_actions, MainWindow._make_menus and edit_tools.TOOLS at
 | Fit Width | `n1cepdf/ui/main_window.py` · `view.fit_width(` | source_canvas / Original PDF | — | page rendering and native window; shortcut comparison incomplete | Partial |
 | Fit Page | `n1cepdf/ui/main_window.py` · `view.fit_page(` | source_canvas / Original PDF | — | page rendering and native window; shortcut comparison incomplete | Partial |
 | Actual Size | `n1cepdf/ui/main_window.py` · `view.actual_size(` | source_canvas / Original PDF | — | page rendering and native window; shortcut comparison incomplete | Partial |
-| Toggle Sidebar | `n1cepdf/ui/main_window.py` · `self.toggle_sidebar` | N1ceApp::navigation / View | — | Unicode match offsets; bookmark and thumbnail parity pending | Partial |
+| Toggle Sidebar | `n1cepdf/ui/main_window.py` · `self.toggle_sidebar` | N1ceApp::navigation / View | — | Unicode offsets; nested bookmarks, local actions; thumbnail sidebar incomplete | Partial |
 | Previous Page | `n1cepdf/ui/main_window.py` · `prev_page(` | source_canvas / Original PDF | — | page rendering and native window; shortcut comparison incomplete | Partial |
 | Next Page | `n1cepdf/ui/main_window.py` · `next_page(` | source_canvas / Original PDF | — | page rendering and native window; shortcut comparison incomplete | Partial |
-| Rotate Page | `n1cepdf/ui/main_window.py` · `rotate_current(90` | Physical PDF page operation missing | — | Pending comparison | Missing |
-| Insert Page | `n1cepdf/ui/main_window.py` · `self.insert_page` | Physical PDF page operation missing | — | Pending comparison | Missing |
-| Delete Page | `n1cepdf/ui/main_window.py` · `self.delete_page` | Physical PDF page operation missing | — | Pending comparison | Missing |
-| Extract Pages… | `n1cepdf/ui/main_window.py` · `self.extract_pages` | Physical PDF page operation missing | — | Pending comparison | Missing |
-| Merge PDFs… | `n1cepdf/ui/main_window.py` · `self.merge_pdfs` | Physical PDF page operation missing | — | Pending comparison | Missing |
-| Search | `n1cepdf/ui/main_window.py` · `show_search(` | N1ceApp::navigation / View | — | Unicode match offsets; bookmark and thumbnail parity pending | Partial |
+| Rotate Page | `n1cepdf/ui/main_window.py` · `rotate_current(90` | physical_pages_toolbar / Pages → edit_physical_page | source retained / atomic PDF copy / opens new tab | physical page order, inheritance, tagged link and reopen tests | Partial |
+| Insert Page | `n1cepdf/ui/main_window.py` · `self.insert_page` | physical_pages_toolbar / Pages → edit_physical_page | source retained / atomic PDF copy / opens new tab | physical page order, inheritance, tagged link and reopen tests | Partial |
+| Delete Page | `n1cepdf/ui/main_window.py` · `self.delete_page` | physical_pages_toolbar / Pages → edit_physical_page | source retained / atomic PDF copy / opens new tab | physical page order, inheritance, tagged link and reopen tests | Partial |
+| Extract Pages… | `n1cepdf/ui/main_window.py` · `self.extract_pages` | physical_pages_toolbar / Pages → edit_physical_page | source retained / atomic PDF copy / opens new tab | physical page order, inheritance, tagged link and reopen tests | Partial |
+| Merge PDFs… | `n1cepdf/ui/main_window.py` · `self.merge_pdfs` | physical_pages_toolbar / Pages → edit_physical_page | source retained / atomic PDF copy / opens new tab | physical page order, inheritance, tagged link and reopen tests | Partial |
+| Search | `n1cepdf/ui/main_window.py` · `show_search(` | N1ceApp::navigation / View | — | Unicode offsets; nested bookmarks, local actions; thumbnail sidebar incomplete | Partial |
 | Document Properties… | `n1cepdf/ui/main_window.py` · `self.show_properties` | Workspace::backstage / Info | — | Pending comparison | Partial |
 | Распознать текст (OCR)… | `n1cepdf/ui/main_window.py` · `start_ocr(` | start_open / OCR profile; recognition during import | editable text / project + PDF / yes | TSV test; Tesseract packaged smoke | Partial |
 | About N1cePDF | `n1cepdf/ui/main_window.py` · `self.show_about` | Workspace::backstage / tab bar | — | Pending comparison | Implemented |
@@ -82,3 +82,6 @@ Source: MainWindow._make_actions, MainWindow._make_menus and edit_tools.TOOLS at
 | Themes / restoration / recovery | theme and services/recent | settings dialog and Workspace | — / settings / named file tabs | settings schema + recent migration; crash recovery pending | Partial |
 | User profiles, interface languages, performance | application preferences and new requirements | settings dialog | — / profile JSON / yes | English/Romanian interface, custom themes, recovery and shortcut profiles pending | Partial |
 | Original installer upgrade | packaging/N1cePDF.iss | same AppId, install scope and Open With registry | existing data retained | upgrade over real 1.x awaits disposable Windows account | Partial |
+
+| Physical copy guards | page_manager, main_window | source page toolbar / edit_physical_page | separate result PDF / input held in tab / reopen | signed-copy rejection, exact original prefix for rotation, logical references and native PDFium rendering | Implemented |
+| Outline tree and metadata | sidebar / bookmarks, MainWindow.show_properties | source_info / Navigation → Bookmarks, File → Info | read-only properties of original PDF | nested duplicate outline titles and explicit and action destinations | Implemented |

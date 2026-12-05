@@ -134,6 +134,51 @@ pub struct RenderedPage {
     pub rgba: Vec<u8>,
 }
 
+#[derive(Default, Debug)]
+pub struct SourceInfo {
+    pub properties: Vec<(String, String)>,
+    pub bookmarks: Vec<(usize, String, Option<usize>)>,
+}
+
+pub fn source_info(bytes: &[u8]) -> Result<SourceInfo> {
+    with_pdfium(|pdfium| {
+        let doc = pdfium.load_pdf_from_byte_slice(bytes, None)?;
+        let mut info = SourceInfo::default();
+        for field in doc.metadata().iter() {
+            info.properties
+                .push((format!("{:?}", field.tag_type()), field.value().to_owned()));
+        }
+        if let Ok(revision) = doc.permissions().security_handler_revision() {
+            info.properties
+                .push(("Security".into(), format!("{revision:?}")));
+        }
+        let mut depths = std::collections::HashMap::new();
+        for bookmark in doc.bookmarks().iter() {
+            let depth = bookmark
+                .parent()
+                .and_then(|p| depths.get(&p).copied())
+                .map_or(0, |n: usize| n + 1);
+            let page = bookmark
+                .destination()
+                .and_then(|d| d.page_index().ok())
+                .or_else(|| {
+                    bookmark.action().and_then(|a| {
+                        a.as_local_destination_action()?
+                            .destination()
+                            .ok()?
+                            .page_index()
+                            .ok()
+                    })
+                })
+                .and_then(|n| usize::try_from(n).ok());
+            info.bookmarks
+                .push((depth, bookmark.title().unwrap_or_default(), page));
+            depths.insert(bookmark, depth);
+        }
+        Ok(info)
+    })
+}
+
 pub fn render_file_thumbnail(path: &std::path::Path) -> Result<RenderedPage> {
     with_pdfium(|pdfium| {
         let doc = pdfium.load_pdf_from_file(path, None)?;

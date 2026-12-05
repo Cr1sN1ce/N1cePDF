@@ -12,7 +12,7 @@ mod tests;
 pub use export::{export_pdf, export_pdf_bytes};
 pub use import::{ImportOptions, OcrMode, import_pdf, import_pdf_bytes};
 pub use ocr::discover_ocr_languages;
-pub use runtime::{PdfInspection, inspect_pdf};
+pub use runtime::{PdfInspection, SourceInfo, inspect_pdf, source_info};
 pub use runtime::{
     RenderedPage, extract_pdf_text, render_file_thumbnail, render_source_page, runtime_available,
 };
@@ -57,3 +57,6 @@ pub(crate) const PROJECT_ATTACHMENT: &str = "N1cePDF-editable-document.n1pdf";
 pub(crate) const PROJECT_MAGIC: &[u8] = b"N1CEPDF-EDITABLE-1\n";
 
 pub(crate) const PROJECT_TABLE_MAGIC: &[u8] = b"N1CEPDF-EDITABLE-2\n";
+
+mod pages;
+pub use pages::{PhysicalPageEdit, edit_physical_page};
