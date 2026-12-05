@@ -270,6 +270,19 @@ fn failed_export_does_not_replace_existing_file() {
 }
 
 #[test]
+fn missing_image_page_cannot_be_hidden_by_the_editable_attachment() {
+    let temporary = tempfile::tempdir().unwrap();
+    let path = temporary.path().join("existing.pdf");
+    std::fs::write(&path, b"existing file").unwrap();
+    let document = image_document();
+    let mut plan = layout(&document);
+    plan.images[0].page = plan.pages.len();
+    let error = export_pdf(&path, &document, &plan).unwrap_err();
+    assert!(error.to_string().contains("nonexistent layout page"));
+    assert_eq!(std::fs::read(path).unwrap(), b"existing file");
+}
+
+#[test]
 fn latin_ligatures_keep_searchable_character_order() {
     let document = Document::with_text("Netflix fi fl ffi ffl autentificare reflectat office");
     let bytes = export_pdf_bytes(&document, &layout(&document)).unwrap();

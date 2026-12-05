@@ -47,6 +47,34 @@ pub fn export_pdf_bytes(document: &Document, layout: &LayoutPlan) -> Result<Vec<
     if layout.pages.is_empty() {
         return Err(PdfError::Export("There are no laid out pages".into()));
     }
+    let mut page_text = vec![Vec::new(); layout.pages.len()];
+    let mut page_images = vec![Vec::new(); layout.pages.len()];
+    if layout
+        .pages
+        .iter()
+        .enumerate()
+        .any(|(index, page)| page.index != index)
+    {
+        return Err(PdfError::Export(
+            "Layout page indexes must be in document order".into(),
+        ));
+    }
+    for run in &layout.text {
+        page_text
+            .get_mut(run.page)
+            .ok_or_else(|| {
+                PdfError::Export("Text is assigned to a nonexistent layout page".into())
+            })?
+            .push(run);
+    }
+    for image in &layout.images {
+        page_images
+            .get_mut(image.page)
+            .ok_or_else(|| {
+                PdfError::Export("An image is assigned to a nonexistent layout page".into())
+            })?
+            .push(image);
+    }
     let expected = normalized(&document.text());
     let arranged = normalized(
         &layout
@@ -100,10 +128,10 @@ pub fn export_pdf_bytes(document: &Document, layout: &LayoutPlan) -> Result<Vec<
         let mut annotations = Vec::new();
         {
             let mut surface = page.surface();
-            for placed in layout
-                .images
+            for placed in page_images[planned_page.index]
                 .iter()
-                .filter(|p| p.page == planned_page.index && p.placement != ImagePlacement::InFront)
+                .copied()
+                .filter(|p| p.placement != ImagePlacement::InFront)
             {
                 draw_image(
                     &mut surface,
@@ -113,7 +141,7 @@ pub fn export_pdf_bytes(document: &Document, layout: &LayoutPlan) -> Result<Vec<
                     &images,
                 )?;
             }
-            for run in layout.text.iter().filter(|t| t.page == planned_page.index) {
+            for run in &page_text[planned_page.index] {
                 if run.text.is_empty() {
                     continue;
                 }
@@ -182,10 +210,10 @@ pub fn export_pdf_bytes(document: &Document, layout: &LayoutPlan) -> Result<Vec<
                     ));
                 }
             }
-            for placed in layout
-                .images
+            for placed in page_images[planned_page.index]
                 .iter()
-                .filter(|p| p.page == planned_page.index && p.placement == ImagePlacement::InFront)
+                .copied()
+                .filter(|p| p.placement == ImagePlacement::InFront)
             {
                 draw_image(
                     &mut surface,
