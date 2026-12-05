@@ -1,0 +1,15 @@
+[package]
+name = "n1ce-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Canonical document model, editing commands, and project storage for N1cePDF"
+
+[dependencies]
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+thiserror = "2"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+tempfile = "3"
+unicode-segmentation = "1"

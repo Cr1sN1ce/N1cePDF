@@ -1,3 +1,19 @@
+# 2.0.0-alpha.1 — Rust preview
+
+- Replaced the Python/Qt runtime with a native Rust workspace and one canonical document model.
+- Added continuous rich-text editing, logical image anchors, measured inline images, wrapping, rotation-aware layout, and shared undo/redo.
+- Import all PDF pages and nested text/image objects without rejecting documents for tagged links.
+- Preserve unsupported visible glyphs, restore generated-space styling, and validate ligature/searchable-text export.
+- Add atomic project storage and sanitized, content-verified editable PDF reopening.
+- Add unified image controls and contextual icons, source preview/import review, themes and local profiles.
+- Add locked Windows builds, offline native runtimes, portable/preview installers, installed self-test and native-window CI gate.
+
+This is a preview of the new architecture. Arbitrary tables/vector layout and full previous-version feature parity are not claimed. Reflow may change pagination. See README and the import/export review.
+
+---
+
+## Historical Python releases
+
 # Changelog
 
 ## 1.2.0
