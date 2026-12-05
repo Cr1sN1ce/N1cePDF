@@ -5,7 +5,7 @@ from dataclasses import dataclass
 
 import pikepdf
 
-from .geometry import Rect, normalize_rect
+from .geometry import Rect, normalize_rect, rects_intersect
 from .objects import EditObject
 from .pdfium_edit import EditRefused
 
@@ -25,6 +25,7 @@ class AnnotationBand:
     links: tuple[Rect, ...]
     movable: bool
     pending: EditObject | None = None
+    limitation: str = ""
 
 
 @dataclass(frozen=True)
@@ -37,15 +38,15 @@ class AnnotationMove:
     duplicate: bool = False
 
 
-def _movable_widgets(pdf: pikepdf.Pdf) -> set:
+def _widget_limitations(pdf: pikepdf.Pdf) -> dict:
     form = pdf.Root.get("/AcroForm")
     if form is None or "/XFA" in form:
-        return set()
-    allowed = set()
+        return {}
+    reasons = {}
     seen = set()
-    stack = [(field, None, None) for field in form.get("/Fields", ())]
+    stack = [(field, None, None, None) for field in form.get("/Fields", ())]
     while stack:
-        field, inherited_type, parent = stack.pop()
+        field, inherited_type, inherited_value, parent = stack.pop()
         if not isinstance(field, pikepdf.Dictionary) or not field.is_indirect or field.objgen in seen:
             continue
         reference = field.get("/Parent")
@@ -53,15 +54,71 @@ def _movable_widgets(pdf: pikepdf.Pdf) -> set:
             continue
         seen.add(field.objgen)
         field_type = field.get("/FT", inherited_type)
-        if str(field_type) in ("/Tx", "/Btn", "/Ch") and field.get("/Subtype") == "/Widget":
-            allowed.add(field.objgen)
-        stack.extend((kid, field_type, field.objgen) for kid in field.get("/Kids", ()))
-    return allowed
+        value = field.get("/V", inherited_value)
+        if field.get("/Subtype") == "/Widget":
+            if str(field_type) == "/Sig":
+                reasons[field.objgen] = "" if value is None else "digitally signed field"
+            elif str(field_type) in ("/Tx", "/Btn", "/Ch"):
+                reasons[field.objgen] = ""
+            else:
+                reasons[field.objgen] = f"unsupported form field {field_type}"
+        stack.extend((kid, field_type, value, field.objgen) for kid in field.get("/Kids", ()))
+    return reasons
+
+
+def _parent_tree_entries(pdf):
+    root = pdf.Root.get("/StructTreeRoot")
+    tree = root.get("/ParentTree") if root is not None else None
+    entries, visited = {}, set()
+    nodes = [tree] if isinstance(tree, pikepdf.Dictionary) else []
+    while nodes:
+        node = nodes.pop()
+        if not isinstance(node, pikepdf.Dictionary):
+            return {}
+        if node.is_indirect:
+            if node.objgen in visited:
+                return {}
+            visited.add(node.objgen)
+        numbers = node.get("/Nums", ())
+        if len(numbers) % 2:
+            return {}
+        for i in range(0, len(numbers), 2):
+            key = numbers[i]
+            if not isinstance(key, int) or key in entries:
+                return {}
+            entries[key] = numbers[i + 1]
+        nodes.extend(node.get("/Kids", ()))
+    return entries
+
+
+def _tagged_reference(entries, annot, page):
+    number = annot.get("/StructParent")
+    owner = entries.get(number) if isinstance(number, int) else None
+    if not isinstance(owner, pikepdf.Dictionary) or not annot.is_indirect:
+        return None
+    children = owner.get("/K")
+    siblings = list(children) if isinstance(children, pikepdf.Array) else [children]
+    refs = []
+    for child in siblings:
+        if not isinstance(child, pikepdf.Dictionary) or child.get("/Type") != "/OBJR":
+            continue
+        obj = child.get("/Obj")
+        if isinstance(obj, pikepdf.Dictionary) and obj.is_indirect and obj.objgen == annot.objgen:
+            refs.append(child)
+    if len(refs) != 1:
+        return None
+    reference = refs[0]
+    previous_page = reference.get("/Pg", owner.get("/Pg"))
+    if previous_page is not None and (not isinstance(previous_page, pikepdf.Dictionary)
+                                      or previous_page.objgen != page.objgen):
+        return None
+    return reference
 
 
 def annotation_bands(pdf: pikepdf.Pdf, page: pikepdf.Page) -> tuple[AnnotationBand, ...]:
     entries = list(page.obj.get("/Annots", ()))
-    widgets = _movable_widgets(pdf)
+    widgets = _widget_limitations(pdf)
+    tag_entries = _parent_tree_entries(pdf) if any("/StructParent" in obj for obj in entries) else {}
     by_ref = {obj.objgen: i for i, obj in enumerate(entries) if obj.is_indirect}
     neighbors = [set() for _ in entries]
     related_elsewhere = set()
@@ -92,26 +149,51 @@ def annotation_bands(pdf: pikepdf.Pdf, page: pikepdf.Page) -> tuple[AnnotationBa
                 stack.extend(neighbors[j] - group)
         seen.update(group)
         bounds, popup_bounds, links = [], [], []
-        movable = not bool(group & related_elsewhere)
+        limitations = ["related comment or popup is on a different page"] if group & related_elsewhere else []
         for j in sorted(group):
             obj = entries[j]
             kind = str(obj.get("/Subtype"))
             rect = obj.get("/Rect")
             if rect is None or len(rect) != 4:
-                movable = False
+                limitations.append(f"{kind} has no valid rectangle")
                 continue
             bbox = normalize_rect(tuple(map(float, rect)))
             (popup_bounds if kind == "/Popup" else bounds).append(bbox)
             if kind == "/Link":
                 links.append(bbox)
-            if (kind not in _MOVABLE and obj.objgen not in widgets) or "/StructParent" in obj:
-                movable = False
+            if kind == "/Widget":
+                reason = widgets.get(obj.objgen, "widget is outside the supported AcroForm field tree")
+                if reason:
+                    limitations.append(reason)
+            elif kind not in _MOVABLE:
+                limitations.append(f"unsupported annotation {kind}")
+            if "/StructParent" in obj and _tagged_reference(tag_entries, obj, page.obj) is None:
+                limitations.append(f"{kind} tag has no matching ParentTree object reference")
         rects = bounds or popup_bounds
         if rects:
             bbox = (min(r[0] for r in rects), min(r[1] for r in rects),
                     max(r[2] for r in rects), max(r[3] for r in rects))
-            bands.append(AnnotationBand(tuple(sorted(group)), bbox, tuple(links), movable))
+            bands.append(AnnotationBand(tuple(sorted(group)), bbox, tuple(links), not limitations,
+                                        limitation="; ".join(dict.fromkeys(limitations))))
     return tuple(bands)
+
+
+def touches_flow(band, boxes):
+    return any(rects_intersect(band.bbox, rect, -2) for rect in boxes)
+
+
+def page_marked_ids(page):
+    properties = page.Resources.get("/Properties", {})
+    result = set()
+    for args, operator in pikepdf.parse_content_stream(page):
+        if str(operator) != "BDC" or len(args) != 2:
+            continue
+        item = args[1]
+        if isinstance(item, pikepdf.Name):
+            item = properties.get(str(item))
+        if isinstance(item, pikepdf.Dictionary) and "/MCID" in item:
+            result.add(int(item.MCID))
+    return result
 
 
 def _translated(array, dy):
@@ -151,7 +233,8 @@ def _markup_appearance(pdf, obj, move):
 
 def move_annotations(pdf: pikepdf.Pdf, page: int, moves: tuple[AnnotationMove, ...]):
     """Apply after continuation pages are inserted. Return exact prior values for undo."""
-    moves = tuple(move for move in moves if move.band.indexes)
+    moves = tuple(move for move in moves if move.band.indexes and
+                  (move.dy or move.page_offset or move.rect is not None or move.duplicate))
     if not moves:
         return []
     source = pdf.pages[page].obj
@@ -159,13 +242,22 @@ def move_annotations(pdf: pikepdf.Pdf, page: int, moves: tuple[AnnotationMove, .
     removed = set()
     destinations = {}
     changes = []
+    tag_entries = _parent_tree_entries(pdf) if any("/StructParent" in a for a in annots) else {}
     for move in moves:
         if not move.band.movable:
-            raise EditRefused("A signature field, unsupported widget, tagged annotation or related comment cannot be moved safely.")
+            kinds = ", ".join(dict.fromkeys(str(annots[i].get("/Subtype", "/Unknown")) for i in move.band.indexes))
+            raise EditRefused(f"Page {page + 1}, {kinds}: {move.band.limitation or 'movement is unsupported'}.")
         dest = pdf.pages[page + move.page_offset].obj
         moved_popups = set()
         for index in move.band.indexes:
             obj = annots[index]
+            if "/StructParent" in obj:
+                reference = _tagged_reference(tag_entries, obj, source)
+                if reference is None or move.duplicate:
+                    reason = "splitting a tagged annotation needs a separate structure entry" if move.duplicate else "invalid ParentTree reference"
+                    raise EditRefused(f"Page {page + 1}, {obj.Subtype}: {reason}.")
+                if move.page_offset:
+                    changes.append((reference, "/Pg", reference.get("/Pg"), dest))
             if move.duplicate:
                 obj = pdf.make_indirect(pikepdf.Dictionary(obj))
                 if "/NM" in obj:

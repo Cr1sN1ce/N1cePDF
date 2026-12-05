@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.2.1
+
+- Open Continuous Editing for supported ranges in mixed PDFs. Preserve other pages and carry supported images, hyperlinks and notes into the exported copy.
+- Move a verified tagged annotation without severing its ParentTree reference. Keep unrelated protected annotations in place and report the page and reason when movement is unsafe.
+
 ## 1.2.0
 
 - Restore paginated Square, Tight and Through wrapping, including links and text markup split across continuation pages.

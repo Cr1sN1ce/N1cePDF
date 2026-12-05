@@ -262,12 +262,12 @@ class InlineFlow:
             plan = EditPlan("Reflow text", "replace", self.key, self.revision,
                             draft.run.text, value,
                             build=lambda: [ReflowSwap(session, self.key, result)])
-            self.owner.cancel_flow()
             try:
                 session.commit(plan)
             except EditRefused as exc:
-                self.owner._say(str(exc))
+                failed(exc)
                 return
+            self.owner.cancel_flow()
             if callback:
                 callback()
 

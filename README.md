@@ -1,12 +1,12 @@
-# N1cePDF 1.2.0
+# N1cePDF 1.2.1
 
 Offline desktop PDF workspace (Python + PySide6 Qt Widgets): view, search, annotate and edit PDFs.
 No network access, accounts or telemetry. Phase 1 (viewer) and Phase 2 (editing) are described in
 `docs/feature-matrix.md` and `docs/phase2-feature-matrix.md`, which list exactly what is verified,
 unverified or unsupported.
 
-Use the page tools to edit the original PDF layout. For a supported text-only PDF, choose
-**Edit → Document Editing** to edit content from multiple pages in one rich-text workspace
+Use the page tools to edit the original PDF layout. Choose **Edit → Continuous Editing**
+to edit a supported range of pages in one rich-text workspace
 and save a new searchable PDF. The original stays in its own tab. The **Text** sidebar
 also identifies text found in nested PDF objects. Double-click a supported Form text entry
 to edit that occurrence. Other uses of the same object retain their original text.
@@ -17,7 +17,7 @@ image-region scope in the OCR dialog.
 
 ## Install on Windows (end users)
 
-Run `N1cePDF-Setup-1.2.0.exe` (Windows x64). No Python, pip or internet connection is needed — the installer bundles the
+Run `N1cePDF-Setup-1.2.1.exe` (Windows x64). No Python, pip or internet connection is needed — the installer bundles the
 Python runtime, Qt, PDFium, Python dependencies and Tesseract with English, Russian and Romanian OCR models. The wizard offers:
 
 * **Destination folder** – default `%LOCALAPPDATA%\Programs\N1cePDF` (per-user, no administrator rights).
@@ -54,7 +54,7 @@ N1cePDF registrations/directories/shortcuts), `-SkipTests` (iteration only, neve
 
 Read-only installation-test preflight (does not launch Setup or an uninstaller):
 
-    powershell -ExecutionPolicy Bypass -File packaging\verify-installer.ps1 -Installer release\N1cePDF-Setup-1.2.0.exe -PreflightOnly
+    powershell -ExecutionPolicy Bypass -File packaging\verify-installer.ps1 -Installer release\N1cePDF-Setup-1.2.1.exe -PreflightOnly
 
 Direct installation tests additionally require `-AllowInstallAndUninstall` after user approval.
 See [installer investigation and remaining verification](docs/windows-installer-audit-1.1.0.md).
@@ -62,7 +62,7 @@ See [installer investigation and remaining verification](docs/windows-installer-
 The script: 1 checks the environment → 2 creates `.venv-build` and installs `requirements/build.txt` →
 3 runs the full test suite and **stops on any failure** → 4 builds `dist\N1cePDF\` with PyInstaller (onedir, windowed,
 `packaging/N1cePDF.spec`) → 5 smoke-tests the packaged exe → 6 compiles `packaging/N1cePDF.iss` →
-7 verifies `release\N1cePDF-Setup-1.2.0.exe` exists (writes a `.sha256` and `build-environment.txt` with the exact
+7 verifies `release\N1cePDF-Setup-1.2.1.exe` exists (writes a `.sha256` and `build-environment.txt` with the exact
 package versions used) → 8 optional install test. Then work through `docs/release-checklist.md`.
 
 Packaged-build smoke test on its own: `powershell -File packaging\smoke-test.ps1 -ExeDir dist\N1cePDF`

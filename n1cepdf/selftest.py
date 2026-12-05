@@ -1278,6 +1278,89 @@ def run_side_wrap_restore_check(work: Path, rep: Report) -> None:
     rep.run("Side wrapping restores text and split annotations across pages", check)
 
 
+def run_continuous_sections_check(work: Path, rep: Report) -> None:
+    def check():
+        import io
+        import threading
+        import pikepdf
+        from PIL import Image
+        from PySide6.QtGui import QTextCursor
+        from PySide6.QtWidgets import QApplication
+        from reportlab.lib.utils import ImageReader
+        from reportlab.pdfgen.canvas import Canvas
+        from .core.renderer import PageRenderer
+        from .edit.document_sections import document_editing_sections
+        from .ui.document_editor import RichDocumentEditor, export_text_document
+
+        app = QApplication.instance() or QApplication(["N1cePDF"])
+        source, output = work / "mixed document.pdf", work / "mixed document saved.pdf"
+        image = Image.new("RGB", (18, 14), "blue")
+        pdf = Canvas(str(source), pagesize=(400, 500))
+        pdf.drawString(30, 430, "Read the website")
+        pdf.linkURL("https://example.test/continuous", (30, 425, 125, 444))
+        pdf.drawString(30, 390, "Opening paragraph")
+        pdf.drawString(30, 360, "Adjacent paragraph")
+        pdf.drawImage(ImageReader(image), 30, 230, 70, 55)
+        pdf.showPage()
+        pdf.drawString(30, 430, "Second page content")
+        pdf.textAnnotation("Review this", (220, 419, 236, 435))
+        pdf.showPage()
+        pdf.circle(130, 250, 60)
+        pdf.drawString(30, 420, "Protected illustration")
+        pdf.save()
+        data = source.read_bytes()
+        rendered = PageRenderer(data)
+        try:
+            spans, protected = document_editing_sections(rendered, data, threading.Event())
+        finally:
+            rendered.close()
+        assert len(spans) == 1 and len(spans[0].pages) == 2 and 2 in protected
+        edit = RichDocumentEditor(None, source, section=spans[0])
+        edit.show()
+        app.processEvents()
+        try:
+            text = edit.editor.document()
+            start = text.find("Opening")
+            end = text.find("paragraph", text.find("Adjacent").position())
+            cursor = QTextCursor(text)
+            cursor.setPosition(start.selectionStart())
+            cursor.setPosition(end.selectionEnd(), QTextCursor.MoveMode.KeepAnchor)
+            assert "\u2029" in cursor.selectedText()
+            cursor.insertText("Rewritten paragraphs\nAdditional paragraph")
+            edit.editor.setTextCursor(cursor)
+            png = io.BytesIO()
+            image.save(png, "PNG")
+            edit.editor.add_image(png.getvalue(), 35, 27)
+            edit.editor.undo()
+            edit.editor.redo()
+            cursor = text.find("Additional paragraph")
+            cursor.clearSelection()
+            cursor.insertText("\n" + "\n".join(f"Expansion line {i:03d}" for i in range(90)))
+            export_text_document(text, output, spans[0])
+            with pikepdf.open(output) as saved:
+                assert len(saved.pages) >= 4
+            edit.editor.undo()
+            export_text_document(text, output, spans[0])
+            with pikepdf.open(output) as saved, pikepdf.open(source) as old:
+                assert len(saved.pages) == 2
+                assert saved.pages[-1].Contents.read_bytes() == old.pages[-1].Contents.read_bytes()
+                assert any(a.Subtype == "/Link" and str(a.A.URI) == "https://example.test/continuous"
+                           for a in saved.pages[0].Annots)
+                assert any(a.Subtype == "/Text" and str(a.Contents) == "Review this" for a in saved.pages[0].Annots)
+            reopened = PageRenderer(output.read_bytes())
+            try:
+                assert "Rewritten paragraphs" in reopened.page_text(0)
+                assert sum(o.kind == "image" for o in reopened.page_content(0).objects) == 2
+            finally:
+                reopened.close()
+            assert source.read_bytes() == data
+        finally:
+            edit.accept()
+        return "Selected across paragraphs, inserted an image, expanded and contracted pages, and retained a link, note and protected page"
+
+    rep.run("Continuous Editing preserves mixed PDF content", check)
+
+
 def main(argv: list[str]) -> int:
     """argv: the full command line; ``--self-test`` may be followed by a result path."""
     args = argv[1:]
@@ -1312,6 +1395,11 @@ def main(argv: list[str]) -> int:
             run_image_continuation_restore_check(work, rep)
         if rep.ok and with_gui:
             run_side_wrap_restore_check(work, rep)
+        if rep.ok and with_gui:
+            run_continuous_sections_check(work, rep)
+        if rep.ok and '--tagged-report-test' in args:
+            from .tagged_selftest import run_tagged_report_check
+            run_tagged_report_check(work, rep, Path(args[args.index('--tagged-report-test') + 1]))
     finally:
         data = json.dumps(rep.as_dict(), indent=2, ensure_ascii=False)
         target = result_path or (work / "selftest-result.json")

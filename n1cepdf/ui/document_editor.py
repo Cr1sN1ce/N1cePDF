@@ -18,6 +18,8 @@ from PySide6.QtWidgets import (QColorDialog, QDialog, QDialogButtonBox, QFileDia
                                QSpinBox, QTextEdit, QToolBar, QVBoxLayout)
 
 from ..edit.session import default_style
+from ..edit.document_sections import DocumentImage, compose_section
+from ..edit.pdfium_edit import EditRefused
 from ..edit.structured_text import Table, reconstructed_paragraphs
 from ..edit.image_import import IMAGE_EXTENSIONS, IMAGE_FILTER, MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS, ImageImportError, read_image
 from ..runtime import resource_path
@@ -121,10 +123,11 @@ class _RichText(QTextEdit):
             QMessageBox.warning(self, "Image could not be inserted", str(error))
 
 
-def export_text_document(document, destination: Path) -> None:
+def export_text_document(document, destination: Path, section=None) -> None:
     """Render searchable PDF text, validate the temporary file, then replace atomically."""
     handle, path = tempfile.mkstemp(prefix=".n1cepdf-", suffix=".pdf", dir=destination.parent)
     os.close(handle)
+    staged = None
     try:
         writer = QPdfWriter(path)
         writer.setResolution(96)
@@ -144,15 +147,21 @@ def export_text_document(document, destination: Path) -> None:
                     raise ValueError("The exported PDF has no searchable text.")
             finally:
                 renderer.close()
-        os.replace(path, destination)
+        if section is not None:
+            staged = Path(path).with_suffix(".section.pdf")
+            compose_section(section, path, staged)
+        os.replace(staged or path, destination)
     finally:
         Path(path).unlink(missing_ok=True)
+        if staged is not None:
+            staged.unlink(missing_ok=True)
 
 
 class RichDocumentEditor(QDialog):
-    def __init__(self, parent, source: Path | None, pages):
+    def __init__(self, parent, source: Path | None, pages=(), *, section=None, start_page=None):
         super().__init__(parent)
         self.source = source
+        self.section = section
         self.output = None
         self.setWindowTitle("N1cePDF · Document Editing")
         self.resize(900, 680)
@@ -207,7 +216,12 @@ class RichDocumentEditor(QDialog):
         extra.addAction("Redo", self.editor.redo)
         self.editor.currentCharFormatChanged.connect(
             lambda fmt: (family.setCurrentFont(fmt.font()), size.setValue(round(fmt.fontPointSize() or 12))))
-        layout.addWidget(QLabel("Edit the reconstructed text and save it as a separate PDF."))
+        if section is None:
+            hint = "Document Editing · Save changes to a separate PDF."
+        else:
+            hint = (f"Document Editing · Source pages {section.start + 1}–{section.start + len(section.pages)}. "
+                    "Other pages stay in the PDF copy.")
+        layout.addWidget(QLabel(hint))
         layout.addWidget(self.editor)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
         buttons.addButton("Save PDF copy…", QDialogButtonBox.ButtonRole.AcceptRole)
@@ -216,20 +230,30 @@ class RichDocumentEditor(QDialog):
         layout.addWidget(buttons)
 
         cursor = self.editor.textCursor()
-        for index, paragraph in enumerate(reconstructed_paragraphs(pages)):
-            if index:
-                cursor.insertBlock()
-            if isinstance(paragraph, Table):
-                table = self._make_table(cursor, len(paragraph.cells), len(paragraph.cells[0]), paragraph.bordered)
-                for row, column, height, width in paragraph.merges:
-                    table.mergeCells(row, column, height, width)
-                for row, cells in enumerate(paragraph.cells):
-                    for column, spans in enumerate(cells):
-                        self._insert_spans(table.cellAt(row, column).firstCursorPosition(), spans)
-                cursor.movePosition(QTextCursor.MoveOperation.End)
-            else:
-                self._insert_spans(cursor, paragraph.spans)
-        cursor.movePosition(QTextCursor.MoveOperation.Start)
+        groups = [p.nodes for p in section.pages] if section is not None else [reconstructed_paragraphs(pages)]
+        first, start_position = True, 0
+        for i, group in enumerate(groups):
+            for j, node in enumerate(group):
+                if not first:
+                    cursor.insertBlock()
+                first = False
+                if section is not None and section.start + i == start_page and j == 0:
+                    start_position = cursor.position()
+                if isinstance(node, Table):
+                    table = self._make_table(cursor, len(node.cells), len(node.cells[0]), node.bordered)
+                    for row, column, height, width in node.merges:
+                        table.mergeCells(row, column, height, width)
+                    for row, cells in enumerate(node.cells):
+                        for column, spans in enumerate(cells):
+                            self._insert_spans(table.cellAt(row, column).firstCursorPosition(), spans)
+                    cursor.movePosition(QTextCursor.MoveOperation.End)
+                elif isinstance(node, DocumentImage):
+                    self.editor.setTextCursor(cursor)
+                    self.editor.add_image(node.data, node.width, node.height)
+                    cursor.movePosition(QTextCursor.MoveOperation.End)
+                else:
+                    self._insert_spans(cursor, node.spans)
+        cursor.setPosition(start_position)
         self.editor.setTextCursor(cursor)
         self.editor.document().clearUndoRedoStacks()
         self.editor.document().setModified(False)
@@ -257,6 +281,10 @@ class RichDocumentEditor(QDialog):
             fmt.setForeground(QColor.fromRgbF(*style.color))
             fmt.setFontWeight(QFont.Weight.Bold if style.bold else QFont.Weight.Normal)
             fmt.setFontItalic(style.italic)
+            if span.href:
+                fmt.setAnchor(True)
+                fmt.setAnchorHref(span.href)
+                fmt.setFontUnderline(True)
             cursor.insertText(span.text, fmt)
 
     @staticmethod
@@ -338,8 +366,8 @@ class RichDocumentEditor(QDialog):
             QMessageBox.warning(self, "Choose another file", "Save the reconstructed document to a separate PDF.")
             return
         try:
-            export_text_document(self.editor.document(), destination)
-        except (OSError, ValueError, pikepdf.PdfError) as error:
+            export_text_document(self.editor.document(), destination, self.section)
+        except (OSError, ValueError, pikepdf.PdfError, EditRefused) as error:
             QMessageBox.warning(self, "PDF could not be saved", str(error))
             return
         self.output = destination

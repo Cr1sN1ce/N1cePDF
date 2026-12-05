@@ -11,7 +11,8 @@ import pypdfium2 as pdfium
 from ..core.pdfium_lock import locked
 from . import pdfium_edit as pe
 from .commands import ContentSwap
-from .flow_annotations import AnnotationBand, AnnotationMove, annotation_bands, move_annotations, restore_annotations
+from .flow_annotations import (AnnotationBand, AnnotationMove, annotation_bands, move_annotations,
+                               restore_annotations, touches_flow)
 from .fonts import FontCatalog, metrics
 from .geometry import Rect
 from .flow_anchors import anchored_moves
@@ -29,6 +30,7 @@ class FlowBuild:
     inserted_offsets: tuple[int, ...] = ()
     reused_offsets: tuple[int, ...] = ()
     image_recovery: dict | None = None
+    replacement_mark: tuple[int, int] | tuple[tuple[int, int], ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -46,6 +48,7 @@ class FlowPage:
     reuse_next: bool
     anchors: tuple
     protected_successors: frozenset[int]
+    replacement_mark: tuple[int, int] | None = None
 
     @property
     def lines(self) -> tuple[pe.TextRun, ...]:
@@ -105,7 +108,8 @@ class FlowPage:
                                     face, self.style)
         if not preview and placements:
             placements = [(text, x, y) for text, x, y in placements if text.strip()]
-            data = append_replacement_text(data, self.run.page, placements, face, self.style, self.run.opacity)
+            data = append_replacement_text(data, self.run.page, placements, face, self.style, self.run.opacity,
+                                           mcid=self.replacement_mark[0] if self.replacement_mark else None)
             pe.verify_replacement_text(data, self.run.page, placements)
         if moves or (preview and self.pending):
             with pikepdf.open(io.BytesIO(data)) as pdf:
@@ -113,7 +117,7 @@ class FlowPage:
                 output = io.BytesIO()
                 pdf.save(output)
                 data = output.getvalue()
-        return FlowBuild(data, note, moves)
+        return FlowBuild(data, note, moves, replacement_mark=self.replacement_mark)
 
     def _apply_preview_annotations(self, pdf, moves, preview):
         move_annotations(pdf, self.run.page, moves)
@@ -181,7 +185,8 @@ class FlowPage:
                                      tuple(obj for obj, _ in objects), shift, drop=dropped)
             text = [line for line in text if line[0].strip()]
             if text and (index or not preview):
-                data = append_replacement_text(data, page, text, face, self.style, self.run.opacity)
+                data = append_replacement_text(data, page, text, face, self.style, self.run.opacity,
+                                               mcid=self.replacement_mark[0] if self.replacement_mark else None)
                 pe.verify_replacement_text(data, page, text)
             results.append(data)
 
@@ -197,7 +202,7 @@ class FlowPage:
             count = len(results) - 1
             inserted = list(range(1, count + 1))
             reused = []
-            if count and self.reuse_next and not recover_image:
+            if count and self.reuse_next and not recover_image and not self.replacement_mark:
                 from .flow_merge import reuse_successor
                 annotation_bottoms = [(m.rect or m.band.bbox)[1] + m.dy
                                       for m in moves if m.page_offset == count]
@@ -235,7 +240,8 @@ class FlowPage:
                 self._apply_preview_annotations(pdf, tuple(moves), preview)
             output = io.BytesIO()
             pdf.save(output)
-        return FlowBuild(output.getvalue(), note, tuple(moves), count, tuple(inserted), tuple(reused), recovery)
+        return FlowBuild(output.getvalue(), note, tuple(moves), count, tuple(inserted), tuple(reused),
+                         recovery, self.replacement_mark)
 
 
 class ReflowSwap(ContentSwap):
@@ -246,6 +252,8 @@ class ReflowSwap(ContentSwap):
         self._reuse_offsets = result.reused_offsets
         self._next_swaps = []
         self._annotation_changes = []
+        self._structure_changes = []
+        self._replacement_mark = result.replacement_mark
         self._layer_changes = []
         self._inserted = None
 
@@ -265,6 +273,10 @@ class ReflowSwap(ContentSwap):
     def do(self):
         pdf = self.session.doc.pdf
         pos = self.session.doc.index_of_key(self.key)
+        from .reflow_structure import apply_mark_migration, plan_mark_migration
+        migration = plan_mark_migration(pdf, pos, self.new_bytes, (*self._insert_offsets, *self._reuse_offsets),
+                                        self._replacement_mark)
+        self._structure_changes = []
         if self._inserted is None:
             self._inserted = self._continuations(pos)
         super().do()
@@ -283,10 +295,12 @@ class ReflowSwap(ContentSwap):
             ]
             if any(self.session.layer.get(old.id) != old for old, _ in self._layer_changes):
                 raise pe.EditRefused("An added object changed while preparing reflow.")
+            self._structure_changes = apply_mark_migration(pdf, pos, migration)
             self._annotation_changes = move_annotations(pdf, pos, self._moves)
             for _, new in self._layer_changes:
                 self.session.layer.replace(new)
         except Exception:
+            restore_annotations(self._structure_changes)
             self._restore_successors(pos)
             for offset in reversed(inserted):
                 del pdf.pages[pos + offset]
@@ -301,6 +315,7 @@ class ReflowSwap(ContentSwap):
     def undo(self):
         pos = self.session.doc.index_of_key(self.key)
         restore_annotations(self._annotation_changes)
+        restore_annotations(self._structure_changes)
         self._restore_successors(pos)
         for old, _ in self._layer_changes:
             self.session.layer.replace(old)
@@ -342,7 +357,7 @@ def prepare_flow(data: bytes, run: pe.TextRun, crop: Rect, rotation: int,
         bands = tuple(band for band in annotation_bands(pdf, source) if in_lane(band.bbox))
         anchors = []
         for band in bands:
-            if band.bbox[1] >= run.bbox[3] or band.bbox[3] <= run.bbox[1]:
+            if not touches_flow(band, (run.bbox,)):
                 continue
             if band.movable and len(band.indexes) == 1:
                 annot = source.obj.Annots[band.indexes[0]]
@@ -368,8 +383,10 @@ def prepare_flow(data: bytes, run: pe.TextRun, crop: Rect, rotation: int,
         and line.bbox[3] < top
         for index, _, _ in line.targets
     }
-    if any(band.bbox[1] < top and band.bbox[3] > bottom and not any(band == a for a, _ in anchors) for band in bands):
-        raise pe.EditRefused("An annotation overlaps this paragraph.")
+    for band in bands:
+        if touches_flow(band, (run.bbox,)) and not any(band == a for a, _ in anchors):
+            raise pe.EditRefused(f"Page {run.page + 1}: an annotation overlaps this paragraph"
+                                 f"{' (' + band.limitation + ')' if band.limitation else ''}.")
     downstream = []
     first_text = min(i.index for i in content.objects if i.kind == "text")
     right_limit = lane_right - 1
@@ -404,5 +421,8 @@ def prepare_flow(data: bytes, run: pe.TextRun, crop: Rect, rotation: int,
     style = replace(default_style(run), size=size, color=run.color,
                     char_spacing=run.char_spacing * run.matrix_scale[1],
                     horizontal_scale=100 * run.matrix_scale[0] / run.matrix_scale[1])
-    downstream_bands = tuple(band for band in bands if band.bbox[3] <= bottom)
-    return FlowPage(data, run, content, crop, right, leading, tuple(downstream), style, downstream_bands, pending, reuse_next, tuple(anchors), protected_successors)
+    downstream_bands = tuple(band for band in bands if band.bbox[3] <= bottom and (
+        band.movable or touches_flow(band, (obj.bbox for obj in downstream))))
+    from .reflow_structure import replacement_marker
+    return FlowPage(data, run, content, crop, right, leading, tuple(downstream), style, downstream_bands, pending,
+                    reuse_next, tuple(anchors), protected_successors, replacement_marker(data, run))

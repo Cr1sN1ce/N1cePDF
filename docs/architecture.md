@@ -1,5 +1,11 @@
 # Architecture
 
+## Continuous Editing (1.2.1)
+
+Each source page is checked independently. Character coverage is compared against the full PDFium inventory before a page is admitted. Supported neighboring pages form one Qt rich-text session. Images stay inline and links and notes use text anchors during PDF export. The resulting pages are grafted into a copy of the original document so protected pages keep their original page objects and content.
+
+Original Layout permits verified tagged annotation references to move. It preserves ParentTree entries and updates the associated OBJR page pointer. A transfer that would orphan marked page content or split a tagged annotation is refused before applying the edit. Unrelated protected fields stay in place.
+
 ## Document Editing (1.2.0)
 
 Original Layout keeps using native PDF object operations and the existing undo stack. The Text sidebar compares source references with each PDFium text-page inventory. Form invocation paths distinguish reused occurrences. Editing a supported form text show clones each form along the selected path, updates only that invocation, and verifies the resulting text and neighboring positions before creating an undo command. Unsupported shows remain diagnostic regions.

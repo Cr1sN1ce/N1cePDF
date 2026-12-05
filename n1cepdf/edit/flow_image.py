@@ -13,7 +13,7 @@ from reportlab.pdfbase.pdfmetrics import stringWidth
 from ..core.pdfium_lock import locked
 from . import pdfium_edit as pe
 from .commands import ContentSwap, RemoveObject
-from .flow_annotations import AnnotationBand, AnnotationMove, annotation_bands, move_annotations
+from .flow_annotations import AnnotationBand, AnnotationMove, annotation_bands, move_annotations, touches_flow
 from .flow_text import FlowBuild, ReflowSwap, prepare_flow
 from .fonts import metrics
 from .image_anchors import ImageAnchor, UpdateImageAnchor, find_anchor, pack_recovery
@@ -275,16 +275,24 @@ def _clear_image_band(data, page, content, index, crop, pending) -> FlowBuild:
     with pikepdf.open(io.BytesIO(data)) as pdf:
         bands = annotation_bands(pdf, pdf.pages[page])
     bands += tuple(AnnotationBand((), bbox(obj), (), True, obj) for obj in pending)
-    objects = [obj for obj in content.objects if obj.index != index
-               and not (obj.kind == "path" and obj.bbox[1] <= crop[1] + 2
-                        and obj.bbox[3] >= crop[3] - 2 and obj.bbox[2] - obj.bbox[0] >= .9 * (crop[2] - crop[0]))]
+    first_text = min((obj.index for obj in content.objects if obj.kind == "text"), default=-1)
+    objects = [obj for obj in content.objects if obj.index != index and not (
+        obj.kind == "path" and (
+            (obj.bbox[1] <= crop[1] + 2 and obj.bbox[3] >= crop[3] - 2
+             and obj.bbox[2] - obj.bbox[0] >= .9 * (crop[2] - crop[0]))
+            or (obj.index < first_text and obj.bbox[2] - obj.bbox[0] > .75 * (crop[2] - crop[0])
+                and obj.bbox[3] - obj.bbox[1] > .75 * (crop[3] - crop[1]))
+        ))]
     floor = image_bottom - _GAP
     # Include complete lines and objects intersecting the picture's vertical band.
     cutoff = image_top + _GAP
     extents = [obj.bbox for obj in (*objects, *bands)] + [line.bbox for line in content.runs]
     while above := [bounds[3] for bounds in extents if bounds[1] < cutoff < bounds[3]]:
         cutoff = max(above)
-    lower = [obj for obj in (*objects, *bands) if obj.bbox[3] <= cutoff]
+    lower_objects = [obj for obj in objects if obj.bbox[3] <= cutoff]
+    associated = [obj.bbox for obj in lower_objects]
+    lower = [*lower_objects, *(band for band in bands if band.bbox[3] <= cutoff
+                                and (band.movable or touches_flow(band, associated)))]
     if not lower:
         return FlowBuild(data, "", ())
     delta = min(0, floor - max(obj.bbox[3] for obj in lower))

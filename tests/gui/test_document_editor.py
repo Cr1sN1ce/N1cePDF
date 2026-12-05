@@ -7,6 +7,59 @@ from n1cepdf.core.renderer import PageRenderer
 from n1cepdf.ui.document_editor import RichDocumentEditor, export_text_document
 
 
+def test_continuous_editing_preserves_images_annotations_and_an_unsupported_page(qtbot, tmp_path):
+    import pikepdf
+    from PIL import Image
+    from reportlab.lib.utils import ImageReader
+    from n1cepdf.edit.document_sections import document_editing_sections
+
+    path = tmp_path / "mixed originals.pdf"
+    pdf = Canvas(str(path), pagesize=(400, 500))
+    pdf.drawString(30, 420, "Visit this website")
+    pdf.linkURL("https://example.test/editor", (30, 417, 126, 434))
+    pdf.drawString(30, 375, "First paragraph")
+    pdf.drawImage(ImageReader(Image.new("RGB", (12, 10), "blue")), 35, 220, 70, 50)
+    pdf.showPage()
+    pdf.drawString(30, 430, "Second paragraph with a note")
+    pdf.textAnnotation("Keep this note", (215, 412, 232, 432))
+    pdf.showPage()
+    pdf.circle(120, 280, 80)
+    pdf.drawString(30, 430, "Protected page")
+    pdf.save()
+    data = path.read_bytes()
+    renderer = PageRenderer(data)
+    try:
+        sections, limitations = document_editing_sections(renderer, data, threading.Event())
+        assert len(sections) == 1 and len(sections[0].pages) == 2
+        assert 2 in limitations
+    finally:
+        renderer.close()
+    editor = RichDocumentEditor(None, path, section=sections[0])
+    qtbot.addWidget(editor)
+    document = editor.editor.document()
+    cursor = document.find("First paragraph")
+    cursor.insertText("Updated first paragraph")
+    next_page = document.find("Second paragraph")
+    next_page.insertText("Updated second paragraph")
+    editor.editor.undo()
+    assert "Updated second paragraph" not in editor.editor.toPlainText()
+    editor.editor.redo()
+    output = tmp_path / "mixed exported.pdf"
+    export_text_document(document, output, sections[0])
+    with pikepdf.open(output) as saved, pikepdf.open(path) as source:
+        assert len(saved.pages) == 2
+        assert saved.pages[-1].obj.Contents.read_bytes() == source.pages[-1].obj.Contents.read_bytes()
+        annots = saved.pages[0].Annots
+        assert str(next(a for a in annots if a.Subtype == "/Link").A.URI) == "https://example.test/editor"
+        assert str(next(a for a in annots if a.Subtype == "/Text").Contents) == "Keep this note"
+    renderer = PageRenderer(output.read_bytes())
+    try:
+        assert any(obj.kind == "image" for obj in renderer.page_content(0).objects)
+        assert "Updated second paragraph" in renderer.page_text(0)
+    finally:
+        renderer.close()
+
+
 def test_index_reports_nested_and_reused_form_text_alongside_editable_text(tmp_path):
     path = tmp_path / "forms.pdf"
     pdf = Canvas(str(path))

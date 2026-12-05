@@ -107,7 +107,8 @@ class MainWindow(QMainWindow):
         add("cancel_edit", "Cancel Operation", self.cancel_edit, "Esc")
         add("select_all", "Select &All", self.select_all, K.SelectAll)
         add("document_text", "Document &Text", lambda: self._with_tab(lambda t: t.show_document_text()), None)
-        add("document_editing", "&Document Editing…", self.edit_document, None)
+        add("document_editing", "Continuous &Editing…", self.edit_document, None, None,
+            "Open Continuous Editing at the current page")
         add("properties_panel", "&Properties Panel", self.toggle_properties, "F10", None, "Show/hide the Properties panel (F10)",
             checkable=True)
         self.act["properties_panel"].setChecked(True)
@@ -722,21 +723,53 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Save pending PDF edits before opening Document Editing.")
             return
         renderer, revision = tab.renderer, tab.doc.revision
+        start_page = tab.view.current_page
 
-        def ready(pages):
-            if pages is None or tab.is_closed or tab.doc.revision != revision or tab.renderer is not renderer:
+        def work(cancel):
+            from ..edit.document_sections import document_editing_sections
+            from ..edit.tagged_sections import tagged_document
+            with tab.doc_lock:
+                if tab.doc.revision != revision:
+                    return (), {}, ()
+                source = tab.doc.snapshot_bytes()
+            if not cancel.is_set():
+                tagged = tagged_document(source, start_page, cancel)
+                if tagged:
+                    return (), {}, tagged
+            sections, limitations = document_editing_sections(renderer, source, cancel)
+            return sections, limitations, ()
+
+        def ready(result):
+            if tab.is_closed or tab.doc.revision != revision or tab.renderer is not renderer:
                 return
-            if (not any(blocks for blocks, _, _ in pages)
-                    or any(missing or complex_page is True for _, missing, complex_page in pages)
-                    or tab.session.layer.all()):
-                QMessageBox.information(self, "Document Editing",
-                                        "This PDF contains graphics, annotations, or text that cannot be reconstructed "
-                                        "safely. Use Original Layout tools for this document.")
+            sections, limitations, tagged = result
+            if tagged and tab.doc.path is not None and not tab.session.layer.all():
+                from .tagged_editor import TaggedEditor
+                editor = TaggedEditor(self, tab.doc.path, tagged, self.runner.submit)
+                if editor.exec() and editor.output is not None:
+                    self.open_path(str(editor.output))
+                editor.deleteLater()
                 return
+            if not sections or tab.session.layer.all():
+                if tab.session.layer.all():
+                    message = "This PDF has preserved OCR overlays. Use Original Layout to edit those overlays."
+                else:
+                    message = "\n".join(f"Page {page + 1} — {reason}" for page, reason in list(limitations.items())[:8])
+                QMessageBox.information(self, "Continuous Editing", message or "No editable section was found.")
+                return
+            section = next((s for s in sections if s.start <= start_page < s.start + len(s.pages)), None)
+            if section is None:
+                labels = [f"Pages {s.start + 1}–{s.start + len(s.pages)}" for s in sections]
+                reason = limitations.get(start_page, "page requires Original Layout")
+                chosen, accepted = QInputDialog.getItem(self, "Continuous Editing",
+                    f"Page {start_page + 1} — {reason}. Choose an editable section:", labels, editable=False)
+                if not accepted:
+                    return
+                section = sections[labels.index(chosen)]
             from .document_editor import RichDocumentEditor
             from ..edit.pdfium_edit import EditRefused
             try:
-                editor = RichDocumentEditor(self, tab.doc.path, pages)
+                editor = RichDocumentEditor(self, tab.doc.path, section=section, start_page=start_page)
             except EditRefused as error:
                 QMessageBox.information(self, "Document Editing", f"{error} Use Original Layout tools.")
                 return
@@ -744,7 +777,7 @@ class MainWindow(QMainWindow):
                 self.open_path(str(editor.output))
             editor.deleteLater()
 
-        self._run(renderer.document_text_index, ready,
+        self._run(work, ready,
                   lambda error: self.statusBar().showMessage(f"Could not read document text ({type(error).__name__})."),
                   "Reading document text…", tab)
 

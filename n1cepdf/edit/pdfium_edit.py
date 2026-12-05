@@ -111,7 +111,7 @@ def _open_page(doc: pdfium.PdfDocument, page_index: int):
 
 
 @locked
-def inspect_page(doc: pdfium.PdfDocument, page_index: int, *, source_pdf: pikepdf.Pdf | None = None) -> PageContent:
+def inspect_page(doc: pdfium.PdfDocument, page_index: int, *, source_pdf: pikepdf.Pdf | None = None, markers=None) -> PageContent:
     """List top-level page objects and text runs. `doc` may be an already-open renderer document."""
     with _open_page(doc, page_index) as (_page, tp, objs):
         content = _inspect(objs, page_index, tp)
@@ -144,7 +144,7 @@ def inspect_page(doc: pdfium.PdfDocument, page_index: int, *, source_pdf: pikepd
         content = replace(content,runs=tuple(replace(run,char_spacing=spacing,horizontal_scale=scale,spacing_known=True)
                            for run,(spacing,scale) in zip(content.runs,states)))
     from .text_layout import group_text
-    return group_text(content)
+    return group_text(content, markers)
 
 
 def _character_layout(objs, tp):
@@ -353,10 +353,11 @@ def remove_text_sources(data: bytes, page_index: int, content: PageContent, targ
 
 @locked
 def reflow_objects(data: bytes, page_index: int, content: PageContent, targets,
-                   downstream: tuple[PageObjectInfo, ...], delta: float, *, drop=(), dx=0.0) -> bytes:
+                   downstream: tuple[PageObjectInfo, ...], delta: float, *, drop=(), dx=0.0, vertical=None) -> bytes:
     """Delete the selected glyphs and translate the content below as PDF objects."""
     indexes = {index for index, _, _ in targets} | set(drop)
     moved = {info.index for info in downstream}
+    vertical = vertical or {}
     with pdfium.PdfDocument(data) as doc:
         with _open_page(doc, page_index) as (page, _tp, objs):
             if len(objs) != len(content.objects):
@@ -371,7 +372,11 @@ def reflow_objects(data: bytes, page_index: int, content: PageContent, targets,
                 obj = objs[info.index]
                 text = obj.extract().strip() if info.kind == "text" else None
                 l, b, r, t = info.bbox
-                if info.index in moved:
+                if info.index in vertical:
+                    scale, shift = vertical[info.index]
+                    pdfium_c.FPDFPageObj_Transform(obj.raw, 1, 0, 0, scale, 0, shift)
+                    b, t = b * scale + shift, t * scale + shift
+                elif info.index in moved:
                     pdfium_c.FPDFPageObj_Transform(obj.raw, 1, 0, 0, 1, dx, delta)
                     l, r = l + dx, r + dx
                     b, t = b + delta, t + delta
@@ -521,12 +526,12 @@ def _import(dst: pikepdf.Pdf, src: pikepdf.Pdf, obj):
     return dst.copy_foreign(obj)
 
 
-def graft_page(pdf: pikepdf.Pdf, page_index: int, new_pdf_bytes: bytes) -> PageSwap:
+def graft_page(pdf: pikepdf.Pdf, page_index: int, new_pdf_bytes: bytes, *, source_page=None) -> PageSwap:
     """Replace only /Contents and /Resources of one page with PDFium's regenerated versions."""
     page = pdf.pages[page_index]
     swap = PageSwap(page.obj.get("/Contents"), page.obj.get("/Resources"))
     with pikepdf.open(io.BytesIO(new_pdf_bytes)) as new:
-        np_ = new.pages[page_index]
+        np_ = new.pages[page_index if source_page is None else source_page]
         contents, res = np_.obj.get("/Contents"), np_.obj.get("/Resources")
         page.obj.Contents = _import(pdf, new, contents) if contents is not None else pdf.make_stream(b"")
         page.obj.Resources = _import(pdf, new, res) if res is not None else pikepdf.Dictionary()

@@ -48,7 +48,10 @@ def _text(run):
     return leading + run.text.strip(" ") + trailing if run.mapped_text.strip(" ") else run.mapped_text
 
 
-def group_text(content: PageContent) -> PageContent:
+def group_text(content: PageContent, markers=None) -> PageContent:
+    def same_group(a, b):
+        return markers is None or markers[a.index] == markers[b.index]
+
     visible = [r for r in content.runs if r.render_mode != 3 and r.opacity > 0]
     rows = []
     standalone = []
@@ -84,7 +87,7 @@ def group_text(content: PageContent) -> PageContent:
                                   prev.baseline[0] < (l + r) / 2 < run.baseline[0]
                                   for l, b, r, t in vertical)
                 if (-0.35 * em <= gap <= .64 * em and not across_rule
-                        and _same_style(prev, run)):
+                        and _same_style(prev, run) and same_group(prev, run)):
                     advance_gap = (run.baseline[0] - prev.advance_end - prev.char_spacing * prev.matrix_scale[0]
                                    if prev.advance_end is not None else gap - .07 * em)
                     space = (advance_gap > .15 * em and _text(prev) and _text(run)
@@ -92,7 +95,7 @@ def group_text(content: PageContent) -> PageContent:
                     # PDFium may expose an explicitly positioned blank as a
                     # zero-ink object, with no character associated to it.
                     for blank in blanks:
-                        if _same_style(prev, blank):
+                        if _same_style(prev, blank) and same_group(prev, blank):
                             parts.append(blank)
                             separators.append("")
                             if _text(blank).isspace():
@@ -122,7 +125,7 @@ def group_text(content: PageContent) -> PageContent:
             prev = paragraph[-1]
             px, py = prev.baseline
             leading = py - y
-            if not (_horizontal(prev) and _horizontal(line) and _same_style(prev, line)
+            if not (_horizontal(prev) and _horizontal(line) and _same_style(prev, line) and same_group(prev, line)
                     and .75 * em <= leading <= 1.65 * em and abs(px - x) <= .32 * em):
                 continue
             if prev.bbox[2] - px < max(2.5 * em, .72 * (line.bbox[2] - x)):

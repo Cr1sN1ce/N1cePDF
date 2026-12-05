@@ -212,7 +212,7 @@ def build_overlay_pdf(box: Rect, objects: list[EditObject], cat: FontCatalog) ->
     return buf.getvalue(), warnings
 
 
-def append_replacement_text(data: bytes, page_index: int, lines, face, style, opacity: float) -> bytes:
+def append_replacement_text(data: bytes, page_index: int, lines, face, style, opacity: float, *, mcid=None) -> bytes:
     """Append generated text operators at page level so saved replacements can be edited again."""
     buf = io.BytesIO()
     c = canvas.Canvas(buf)
@@ -230,13 +230,13 @@ def append_replacement_text(data: bytes, page_index: int, lines, face, style, op
     c.showPage()
     c.save()
     with pikepdf.open(io.BytesIO(data)) as pdf, pikepdf.open(io.BytesIO(buf.getvalue())) as overlay:
-        _append_content(pdf, pdf.pages[page_index], overlay)
+        _append_content(pdf, pdf.pages[page_index], overlay, mcid=mcid)
         out = io.BytesIO()
         pdf.save(out)
         return out.getvalue()
 
 
-def _append_content(pdf: pikepdf.Pdf, page: pikepdf.Page, overlay: pikepdf.Pdf) -> None:
+def _append_content(pdf: pikepdf.Pdf, page: pikepdf.Page, overlay: pikepdf.Pdf, *, mcid=None) -> None:
     """Insert ReportLab drawing operators with collision-free page-local resources."""
     source = overlay.pages[0]
     resources = pikepdf.Dictionary(page.Resources)
@@ -255,15 +255,31 @@ def _append_content(pdf: pikepdf.Pdf, page: pikepdf.Page, overlay: pikepdf.Pdf) 
         if local:
             resources[category] = local
     ops = []
+    text_start = None
+    draws_text = False
     for operands, operator in pikepdf.parse_content_stream(source):
-        category = categories.get(str(operator))
+        op = str(operator)
+        category = categories.get(op)
         args = list(operands)
         if category:
             args[0] = names[category, str(args[0])]
+        if op == "BT":
+            text_start, draws_text = len(ops), False
+        elif op in ("Tj", "TJ", "'", '"'):
+            draws_text = True
+        elif op == "ET" and text_start is not None and not draws_text:
+            # ReportLab emits a font-only prologue even for image-only pages.
+            # PDFium can prune that unused font when moving page objects.
+            del ops[text_start:]
+            text_start = None
+            continue
         ops.append((args, operator))
     page.obj.Resources = resources
     page.contents_add(b"q\n", prepend=True)
-    page.contents_add(b"\nQ\nq\n" + pikepdf.unparse_content_stream(ops) + b"\nQ\n")
+    payload = pikepdf.unparse_content_stream(ops)
+    if mcid is not None:
+        payload = f"/Span <</MCID {mcid}>> BDC\n".encode() + payload + b"\nEMC"
+    page.contents_add(b"\nQ\nq\n" + payload + b"\nQ\n")
 
 
 def append_image(pdf: pikepdf.Pdf, page_index: int, image: ImageBox, catalog: FontCatalog) -> None:

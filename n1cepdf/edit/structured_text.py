@@ -10,6 +10,7 @@ from .pdfium_edit import EditRefused, TextRun
 class StyleSpan:
     text: str
     source: TextRun
+    href: str = ""
 
 
 @dataclass(frozen=True)
