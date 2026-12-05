@@ -53,9 +53,10 @@ const FACES: &[(&str, &[u8])] = &[
 ];
 
 struct InstalledFace {
-    key: String,
     family: String,
-    bytes: Vec<u8>,
+    path: std::path::PathBuf,
+    bytes: std::sync::OnceLock<Option<Vec<u8>>>,
+    face: std::sync::OnceLock<Option<ttf_parser::Face<'static>>>,
 }
 
 #[derive(Default)]
@@ -92,29 +93,19 @@ impl FontResolver {
                 {
                     continue;
                 }
-                if let Ok(bytes) = std::fs::read(p) {
-                    resolver.register(bytes);
+                if let Ok(bytes) = std::fs::read(&p) {
+                    resolver.register(p, &bytes);
                 }
             }
         }
         resolver
     }
 
-    fn register(&mut self, bytes: Vec<u8>) {
-        use ttf_parser::{Face, Permissions, name_id};
-        let Ok(face) = Face::parse(&bytes, 0) else {
+    fn register(&mut self, path: std::path::PathBuf, bytes: &[u8]) {
+        use ttf_parser::name_id;
+        let Some(face) = editable_face(bytes) else {
             return;
         };
-        if face.is_variable()
-            || !face.is_outline_embedding_allowed()
-            || !face.is_subsetting_allowed()
-            || !matches!(
-                face.permissions(),
-                Some(Permissions::Installable | Permissions::Editable)
-            )
-        {
-            return;
-        }
         let name = |id| {
             face.names()
                 .into_iter()
@@ -138,8 +129,40 @@ impl FontResolver {
             self.names
                 .insert((normalized(&alias), bold, italic), key.clone());
         }
-        self.faces
-            .insert(key.clone(), InstalledFace { key, family, bytes });
+        self.faces.insert(
+            key.clone(),
+            InstalledFace {
+                family,
+                path,
+                bytes: Default::default(),
+                face: Default::default(),
+            },
+        );
+    }
+}
+
+fn editable_face(bytes: &[u8]) -> Option<ttf_parser::Face<'_>> {
+    use ttf_parser::{Face, Permissions};
+    let face = Face::parse(bytes, 0).ok()?;
+    (!face.is_variable()
+        && face.is_outline_embedding_allowed()
+        && face.is_subsetting_allowed()
+        && matches!(
+            face.permissions(),
+            Some(Permissions::Installable | Permissions::Editable)
+        ))
+    .then_some(face)
+}
+
+impl InstalledFace {
+    fn bytes(&self) -> Option<&[u8]> {
+        self.bytes
+            .get_or_init(|| {
+                let bytes = std::fs::read(&self.path).ok()?;
+                editable_face(&bytes)?;
+                Some(bytes)
+            })
+            .as_deref()
     }
 }
 
@@ -160,15 +183,22 @@ pub fn font_data(key: &str) -> Option<&'static [u8]> {
         .iter()
         .find(|(name, _)| *name == key)
         .map(|(_, bytes)| *bytes)
-        .or_else(|| resolver().faces.get(key).map(|f| f.bytes.as_slice()))
+        .or_else(|| resolver().faces.get(key).and_then(InstalledFace::bytes))
 }
 
 /// Deterministic substitution uses the same actual font bytes in UI and PDF.
 pub fn resolve_font_key(style: &TextStyle) -> String {
+    resolve_for_char(style, None)
+}
+
+pub(crate) fn resolve_for_char(style: &TextStyle, ch: Option<char>) -> String {
     if let Some(key) =
         resolver()
             .names
             .get(&(normalized(&style.font_family), style.bold, style.italic))
+        && let Some(record) = resolver().faces.get(key)
+        && let Some(face) = record.face.get_or_init(|| editable_face(record.bytes()?))
+        && ch.is_none_or(|c| c.is_control() || face.glyph_index(c).is_some())
     {
         return key.clone();
     }
@@ -208,15 +238,6 @@ pub fn install_fonts(ctx: &egui::Context) {
             vec![name.to_owned(), "DejaVuSans".to_owned()],
         );
     }
-    for f in resolver().faces.values() {
-        fonts
-            .font_data
-            .insert(f.key.clone(), FontData::from_static(&f.bytes).into());
-        fonts.families.insert(
-            FontFamily::Name(f.key.clone().into()),
-            vec![f.key.clone(), "DejaVuSans".to_owned()],
-        );
-    }
     fonts
         .families
         .entry(FontFamily::Proportional)
@@ -228,4 +249,25 @@ pub fn install_fonts(ctx: &egui::Context) {
         .or_default()
         .insert(0, "DejaVuSansMono".to_owned());
     ctx.set_fonts(fonts);
+    ctx.add_font_provider(std::sync::Arc::new(InstalledProvider));
+}
+
+struct InstalledProvider;
+impl egui::epaint::text::FontProvider for InstalledProvider {
+    fn fonts_for_family(&self, family: &FontFamily) -> Vec<egui::epaint::text::FontInsert> {
+        let FontFamily::Name(key) = family else {
+            return Vec::new();
+        };
+        if !key.starts_with("system:") {
+            return Vec::new();
+        }
+        font_data(key)
+            .map(|bytes| egui::epaint::text::FontInsert {
+                name: key.to_string(),
+                data: FontData::from_static(bytes),
+                families: Vec::new(),
+            })
+            .into_iter()
+            .collect()
+    }
 }

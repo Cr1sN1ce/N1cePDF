@@ -151,7 +151,7 @@ try {
 
     $commit = & git rev-parse HEAD
     if ($LASTEXITCODE -ne 0) { $commit = 'unknown' }
-    $worktreeDirty = @(& git status --porcelain).Count -gt 0
+    $worktreeDirty = @(& git -c core.filemode=false status --porcelain).Count -gt 0
     [ordered]@{
         version = $version; commit = $commit; rust = $rustVersion; target = $targetTriple
         worktree_dirty = $worktreeDirty

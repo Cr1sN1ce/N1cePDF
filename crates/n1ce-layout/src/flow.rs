@@ -10,7 +10,7 @@ use n1ce_core::{
 
 use crate::{
     CANVAS_MARGIN, LaidParagraph, LayoutPage, LayoutPlan, PAGE_GAP, PlacedImage, PlacedText,
-    resolve_font_key,
+    fonts::resolve_for_char,
 };
 
 const IMAGE_GAP: f32 = 9.0;
@@ -264,7 +264,10 @@ fn format_for(
     let s = &item.style;
     let color = Color32::from_rgba_unmultiplied(s.color[0], s.color[1], s.color[2], s.color[3]);
     let mut format = TextFormat {
-        font_id: FontId::new(s.size, FontFamily::Name(resolve_font_key(s).into())),
+        font_id: FontId::new(
+            s.size,
+            FontFamily::Name(resolve_for_char(s, Some(item.shown)).into()),
+        ),
         color,
         line_height: Some(s.size * paragraph.style.line_height),
         underline: if s.underline || s.link.is_some() {
@@ -414,7 +417,7 @@ fn export_row(
         }
         let x = row.pos.x + glyph.pos.x - page.rect.left();
         let baseline = row.pos.y + glyph.pos.y - page.rect.top();
-        let key = resolve_font_key(&item.style);
+        let key = resolve_for_char(&item.style, Some(item.shown));
         // Shaping can overlap the positions of multiple logical characters
         // (fi/fl ligatures, combining marks). Never split such a cluster just
         // because glyph advances overlap or are pixel-rounded. A geometry gap
