@@ -376,3 +376,85 @@ def run_tagged_report_check(work, rep, source):
 
     if rep.ok:
         rep.run("Report page 4 uses page-local MCIDs during pagination", check_page_local_mcid)
+
+    def check_project_roundtrip():
+        import io
+        import time
+        from threading import Event
+
+        import pikepdf
+        from PIL import Image
+        from PySide6.QtCore import QTimer
+        from PySide6.QtGui import QTextCursor
+        from PySide6.QtWidgets import QApplication
+
+        from .edit.tagged_sections import tagged_document, write_tagged_section
+        from .services.recent import RecentFiles
+        from .ui.main_window import MainWindow
+        from .ui.tagged_editor import TaggedEditor
+
+        data = source.read_bytes()
+        section = tagged_document(data, 0, Event())
+        app = QApplication.instance() or QApplication([])
+        window = MainWindow(recent=RecentFiles(work / "project-recent.json"))
+        window.show()
+        project = work / "roundtrip.n1cepdf"
+        output = work / "project-export.pdf"
+        editor = TaggedEditor(window, source, section, window.runner.submit)
+        editor.project_path = project
+        p = next(i for i, p in enumerate(section.paragraphs) if p.source.page == 0 and p.marker == 12)
+        cursor = QTextCursor(editor.editor.document().findBlockByNumber(p))
+        cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock)
+        editor.editor.setTextCursor(cursor)
+        image = io.BytesIO()
+        Image.new("RGB", (45, 32), "#274867").save(image, "PNG")
+        editor.add_picture(image.getvalue())
+        editor.save_project()
+        assert project.is_file()
+        expected = editor.snapshot_draft()
+        editor.close()
+        errors, complete = [], []
+        timer = QTimer(window)
+
+        def resume():
+            active = app.activeModalWidget()
+            if not isinstance(active, TaggedEditor):
+                return
+            timer.stop()
+            try:
+                assert active.snapshot_draft() == expected
+                run = next(i for i, p in enumerate(section.paragraphs) if p.source.page == 2 and p.marker == 3)
+                cursor = QTextCursor(active.editor.document().findBlockByNumber(run))
+                cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock)
+                cursor.insertText(" Project round trip.")
+                values, joins, images = active.edits()
+                assert images and write_tagged_section(active.section, values, output, Event(), joins, images)
+                active.save_project()
+                complete.append(True)
+            except Exception as exc:
+                errors.append(exc)
+            finally:
+                active.reject()
+
+        timer.timeout.connect(resume)
+        timer.start(25)
+        try:
+            window.open_path(project)
+            deadline = time.monotonic() + 20
+            while not complete and not errors and time.monotonic() < deadline:
+                app.processEvents()
+                time.sleep(.02)
+            if errors:
+                raise errors[0]
+            assert complete
+        finally:
+            timer.stop()
+            window.close()
+        with pikepdf.open(output) as pdf:
+            assert "/StructTreeRoot" in pdf.Root
+            assert sum(len(p.obj.get("/Annots", ())) for p in pdf.pages) == 8
+        assert source.read_bytes() == data
+        return "Saved a tagged editing project, reopened from the main window, resumed editing, and exported a fresh tagged PDF"
+
+    if rep.ok:
+        rep.run("Editing project reopens and exports tagged report", check_project_roundtrip)

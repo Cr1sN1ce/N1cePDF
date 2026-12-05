@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import base64
 import io
 from uuid import uuid4
 
@@ -17,10 +18,11 @@ _TAG = QTextCharFormat.Property.UserProperty + 1
 
 
 class TaggedEditor(QDialog):
-    def __init__(self, parent, path, section, submit):
+    def __init__(self, parent, path, section, submit, draft=None):
         super().__init__(parent)
         self.path, self.section, self.submit = path, section, submit
         self.output = None
+        self.project_path = path if draft is not None else None
         self.images = {}
         self._preview_job = None
         self._preview_timer = QTimer(self, singleShot=True, interval=450)
@@ -30,6 +32,10 @@ class TaggedEditor(QDialog):
         layout = QVBoxLayout(self)
         self.page_label = QLabel()
         layout.addWidget(self.page_label)
+        protected = sum(p.marker is None for p in section.paragraphs)
+        coverage = QLabel(f"{protected} indexed text blocks are protected. Use Original Layout for unsupported objects.")
+        coverage.setWordWrap(True)
+        layout.addWidget(coverage)
         insert = QPushButton("Insert picture…")
         insert.clicked.connect(self.choose_picture)
         layout.addWidget(insert)
@@ -50,12 +56,15 @@ class TaggedEditor(QDialog):
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
         self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
-        self.buttons.addButton("Save PDF copy…", QDialogButtonBox.ButtonRole.AcceptRole)
+        project = self.buttons.addButton("Save Editing Project…", QDialogButtonBox.ButtonRole.ActionRole)
+        project.clicked.connect(self.save_project)
+        self.buttons.addButton("Export PDF copy…", QDialogButtonBox.ButtonRole.AcceptRole)
         self.buttons.accepted.connect(self.save)
         self.buttons.rejected.connect(self.reject)
         layout.addWidget(self.buttons)
         cursor = self.editor.textCursor()
         start_position = None
+        self._formats = {}
         for index, paragraph in enumerate(section.paragraphs, start=1):
             style = default_style(paragraph.source)
             char = QTextCharFormat()
@@ -68,6 +77,7 @@ class TaggedEditor(QDialog):
             block = QTextBlockFormat()
             block.setProperty(_TAG, index)
             block.setBottomMargin(7)
+            self._formats[index] = block, char
             if index == 1:
                 cursor.setBlockFormat(block)
             else:
@@ -77,12 +87,71 @@ class TaggedEditor(QDialog):
             cursor.insertText(paragraph.text, char)
         cursor.setPosition(start_position or 0)
         self.editor.setTextCursor(cursor)
+        if draft is not None:
+            self.restore_draft(draft)
         self.editor.document().clearUndoRedoStacks()
         self.editor.cursorPositionChanged.connect(self.update_page_label)
         if self.submit is not None:
             self.editor.textChanged.connect(self.schedule_table_preview)
         self.update_page_label()
         self.editor.setFocus()
+
+    def snapshot_draft(self):
+        blocks = []
+        block = self.editor.document().firstBlock()
+        while block.isValid():
+            fragments = []
+            iterator = block.begin()
+            while not iterator.atEnd():
+                fragment = iterator.fragment()
+                fmt = fragment.charFormat()
+                index = fmt.property(_TAG)
+                picture = None
+                if fmt.isImageFormat():
+                    payload, _, _ = self.images[fmt.toImageFormat().name()]
+                    picture = base64.b64encode(payload).decode("ascii")
+                fragments.append((index, fragment.text() if picture is None else "", picture))
+                iterator += 1
+            blocks.append((block.blockFormat().property(_TAG), fragments))
+            block = block.next()
+        return {"blocks": blocks, "cursor": self.editor.textCursor().position()}
+
+    def restore_draft(self, draft):
+        self.editor.clear()
+        cursor = self.editor.textCursor()
+        for position, (index, fragments) in enumerate(draft["blocks"]):
+            fmt, char = self._formats[index]
+            if position:
+                cursor.insertBlock(fmt, char)
+            else:
+                cursor.setBlockFormat(fmt)
+            for tag, text, picture in fragments:
+                if picture is None:
+                    cursor.insertText(text, self._formats[tag][1])
+                else:
+                    self.editor.setTextCursor(cursor)
+                    self.add_picture(base64.b64decode(picture, validate=True), tag)
+                    cursor = self.editor.textCursor()
+        cursor.setPosition(max(0, min(draft["cursor"], self.editor.document().characterCount() - 1)))
+        self.editor.setTextCursor(cursor)
+
+    def save_project(self):
+        from ..edit.tagged_project import SUFFIX, save_project
+
+        output = self.project_path
+        if output is None:
+            name, _ = QFileDialog.getSaveFileName(self, "Save Editing Project",
+                str(self.path.with_suffix(SUFFIX)), "N1cePDF editing projects (*.n1cepdf)")
+            if not name:
+                return
+            output = Path(name).with_suffix(SUFFIX)
+        try:
+            save_project(output, self.section, self.snapshot_draft())
+        except (OSError, EditRefused) as error:
+            self.status.setText(str(error))
+            return
+        self.project_path = output
+        self.status.setText(f"Editing project saved · {output.name}")
 
     def source_index(self):
         cursor = self.editor.textCursor()
@@ -105,10 +174,10 @@ class TaggedEditor(QDialog):
             except (OSError, EditRefused) as error:
                 self.status.setText(str(error))
 
-    def add_picture(self, payload):
+    def add_picture(self, payload, anchor=None):
         from PIL import Image, ImageOps
 
-        index = self.source_index()
+        index = self.source_index() if anchor is None else anchor
         if not isinstance(index, int) or self.section.paragraphs[index - 1].marker is None:
             raise EditRefused("Put the cursor in editable text before inserting a picture.")
         try:

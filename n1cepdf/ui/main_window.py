@@ -415,12 +415,34 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ opening
     def open_dialog(self) -> None:
-        paths, _ = QFileDialog.getOpenFileNames(self, "Open PDFs", "", "PDF documents (*.pdf);;All files (*)")
+        paths, _ = QFileDialog.getOpenFileNames(self, "Open documents", "", "PDF and editing projects (*.pdf *.n1cepdf);;All files (*)")
         for path in paths:
             self.open_path(path)
 
     def open_path(self, path, password: str | None = None) -> None:
         path = str(path)
+        if Path(path).suffix.lower() == ".n1cepdf":
+            from ..edit.pdfium_edit import EditRefused
+            from ..edit.tagged_project import open_project
+            from .tagged_editor import TaggedEditor
+
+            def ready_project(result):
+                if result is None:
+                    return
+                section, draft = result
+                try:
+                    editor = TaggedEditor(self, Path(path), section, self.runner.submit, draft=draft)
+                except (ValueError, TypeError, KeyError, RuntimeError, EditRefused) as error:
+                    self._error("Open Editing Project", str(error))
+                    return
+                if editor.exec() and editor.output is not None:
+                    self.open_path(editor.output)
+                editor.deleteLater()
+
+            self._run(lambda cancel: open_project(Path(path), cancel), ready_project,
+                      lambda error: self._error("Open Editing Project", str(error)),
+                      "Opening editing project…")
+            return
         for t in self._tabs():
             if t.doc.path and same_file(path, t.doc.path):
                 self.tabs.setCurrentWidget(t)
