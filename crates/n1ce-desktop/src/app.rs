@@ -28,7 +28,7 @@ pub(crate) enum Tab {
 pub(crate) enum PendingAction {
     New,
     OpenDialog,
-    OpenPath(PathBuf),
+    FileMenu,
     Quit,
 }
 
@@ -48,6 +48,9 @@ pub(crate) enum WorkerResult {
 
 pub struct N1ceApp {
     pub editor: Editor,
+    pub(crate) navigation: crate::navigation::Navigation,
+    pub(crate) managed: bool,
+    pub(crate) workspace_action: Option<PendingAction>,
     pub(crate) rich: RichEdit<u64>,
     pub(crate) settings: Settings,
     pub(crate) tab: Tab,
@@ -73,7 +76,12 @@ pub struct N1ceApp {
     pub(crate) new_profile_name: String,
     pub(crate) ocr_mode: n1ce_pdf::OcrMode,
     pub(crate) source_view: bool,
+    pub(crate) review_on_edit: bool,
     pub(crate) source_page: usize,
+    pub(crate) source_mode: u8,
+    pub(crate) source_scale: f32,
+    pub(crate) source_fit: u8,
+    pub(crate) source_cache: std::collections::VecDeque<(usize, egui::TextureHandle)>,
     pub(crate) source_texture: Option<egui::TextureHandle>,
     pub(crate) ocr_language_input: String,
     pub(crate) editing_profile: String,
@@ -85,6 +93,14 @@ impl N1ceApp {
         let (settings, error) = Settings::load();
         settings.apply_theme(ctx);
         ctx.set_zoom_factor(settings.zoom);
+        Self::from_settings(settings, error, initial)
+    }
+
+    pub(crate) fn from_settings(
+        settings: Settings,
+        error: Option<String>,
+        initial: Option<PathBuf>,
+    ) -> Self {
         let mut editor = Editor::default();
         editor.document.title = "Без названия".into();
         let ocr_mode = settings.ocr_mode();
@@ -92,6 +108,9 @@ impl N1ceApp {
         rich.select(rich_selection(editor.selection));
         let mut app = Self {
             editor,
+            managed: false,
+            navigation: Default::default(),
+            workspace_action: None,
             rich,
             settings,
             tab: Tab::Home,
@@ -117,7 +136,12 @@ impl N1ceApp {
             new_profile_name: String::new(),
             ocr_mode,
             source_view: false,
+            review_on_edit: false,
             source_page: 0,
+            source_mode: 1,
+            source_scale: 1.0,
+            source_fit: 1,
+            source_cache: Default::default(),
             source_texture: None,
             ocr_language_input: String::new(),
             editing_profile: String::new(),
@@ -138,7 +162,7 @@ impl N1ceApp {
                 self.request(PendingAction::Quit, &ctx);
             }
         }
-        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
+        if !self.managed && ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
             if self.worker.is_some() || self.editor.is_dirty() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.request(PendingAction::Quit, &ctx);
@@ -159,6 +183,13 @@ impl N1ceApp {
             ui.add_enabled_ui(self.can_interact(), |ui| self.toolbar(ui));
         });
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
+        if self.navigation.open {
+            egui::Panel::left("navigation")
+                .default_size(245.)
+                .show(ui, |ui| {
+                    ui.add_enabled_ui(self.can_interact(), |ui| self.navigation(ui));
+                });
+        }
         if self.selected_image.is_some() && !self.source_view {
             egui::Panel::right("image-settings")
                 .default_size(255.0)
@@ -190,8 +221,9 @@ impl N1ceApp {
         }
     }
 
-    fn can_interact(&self) -> bool {
+    pub(crate) fn can_interact(&self) -> bool {
         self.pending.is_none()
+            && self.workspace_action.is_none()
             && self.worker.is_none()
             && !self.allow_close
             && !self.close_after_worker
@@ -202,58 +234,19 @@ impl N1ceApp {
             && self.error.is_none()
     }
 
+    pub(crate) fn enter_editing(&mut self) {
+        self.source_view = false;
+        self.import_report_open |= std::mem::take(&mut self.review_on_edit);
+        self.tab = Tab::Home;
+    }
+
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         egui::MenuBar::new().ui(ui, |ui| {
             ui.label(RichText::new("N1cePDF").strong().size(18.0));
             ui.separator();
-            ui.menu_button("Файл", |ui| {
-                if ui.button("Новый документ       Ctrl+N").clicked() {
-                    ui.close();
-                    self.request(PendingAction::New, ui.ctx());
-                }
-                if ui.button("Открыть PDF / проект  Ctrl+O").clicked() {
-                    ui.close();
-                    self.request(PendingAction::OpenDialog, ui.ctx());
-                }
-                ui.menu_button("Недавние", |ui| {
-                    let paths = self.settings.recent_files.clone();
-                    if paths.is_empty() {
-                        ui.label("Нет недавних файлов");
-                    }
-                    for path in paths {
-                        if ui
-                            .button(path.file_name().unwrap_or_default().to_string_lossy())
-                            .on_hover_text(path.display().to_string())
-                            .clicked()
-                        {
-                            ui.close();
-                            self.request(PendingAction::OpenPath(path), ui.ctx());
-                        }
-                    }
-                });
-                ui.separator();
-                if ui.button("Сохранить проект     Ctrl+S").clicked() {
-                    ui.close();
-                    self.save_project(false);
-                }
-                if ui.button("Сохранить проект как…").clicked() {
-                    ui.close();
-                    self.save_project(true);
-                }
-                if ui.button("Экспортировать PDF   Ctrl+E").clicked() {
-                    ui.close();
-                    self.export_pdf(ui.ctx());
-                }
-                ui.separator();
-                if ui.button("Настройки и профили").clicked() {
-                    ui.close();
-                    self.settings_open = true;
-                }
-                if ui.button("Закрыть").clicked() {
-                    ui.close();
-                    self.request(PendingAction::Quit, ui.ctx());
-                }
-            });
+            if ui.button("Файл").clicked() {
+                self.workspace_action = Some(PendingAction::FileMenu);
+            }
             for (tab, label) in [
                 (Tab::Home, "Главная"),
                 (Tab::Insert, "Вставка"),
@@ -268,7 +261,7 @@ impl N1ceApp {
                 if ui.button("Настройки").clicked() {
                     self.settings_open = true;
                 }
-                ui.label(RichText::new("2.0 alpha").small().weak());
+                ui.label(RichText::new(env!("CARGO_PKG_VERSION")).small().weak());
             });
         });
         ui.separator();
@@ -287,6 +280,32 @@ impl N1ceApp {
                                     });
                                 self.finish_table_change(result);
                                 ui.close();
+                            }
+                        }
+                        let id = self.editor.selection.focus.paragraph;
+                        if self.editor.document.table_for(id).is_some() {
+                            use n1ce_core::{TableAxis, TableEdit};
+                            for (label, axis, edit) in [
+                                (
+                                    "Вставить строку ниже",
+                                    TableAxis::Row,
+                                    TableEdit::InsertAfter,
+                                ),
+                                (
+                                    "Вставить столбец справа",
+                                    TableAxis::Column,
+                                    TableEdit::InsertAfter,
+                                ),
+                                ("Удалить строку", TableAxis::Row, TableEdit::Delete),
+                                ("Удалить столбец", TableAxis::Column, TableEdit::Delete),
+                            ] {
+                                if ui.button(label).clicked() {
+                                    let result = self
+                                        .editor
+                                        .transact(label, |doc| doc.edit_table_axis(id, axis, edit));
+                                    self.finish_table_change(result);
+                                    ui.close();
+                                }
                             }
                         }
                         if ui.button("Разделить объединённую ячейку").clicked()
@@ -364,11 +383,12 @@ impl N1ceApp {
                     }
                 }
                 Tab::View => {
+                    ui.toggle_value(&mut self.navigation.open, "Навигация");
                     if ui
                         .selectable_label(!self.source_view, "Редактирование")
                         .clicked()
                     {
-                        self.source_view = false;
+                        self.enter_editing();
                     }
                     if ui
                         .add_enabled(
@@ -432,13 +452,33 @@ impl N1ceApp {
         } else {
             self.editor.document.style_at(self.editor.selection.focus)
         };
-        let mut family = current.font_family.clone();
+        use egui_richedit::{Model, Property};
+        let selection = rich_selection(self.editor.selection);
+        let model = EditorModel {
+            editor: &mut self.editor,
+            error: &mut self.error,
+        };
+        let mixed_family = model
+            .value(&selection.anchor, &selection.focus, Property::Family)
+            .is_none();
+        let mixed_size = model
+            .value(&selection.anchor, &selection.focus, Property::Size)
+            .is_none();
+        let mut family = if mixed_family {
+            String::new()
+        } else {
+            current.font_family.clone()
+        };
         let before = family.clone();
         egui::ComboBox::from_id_salt("font-family")
-            .selected_text(&family)
+            .selected_text(if mixed_family {
+                "Разные"
+            } else {
+                &family
+            })
             .width(155.0)
             .show_ui(ui, |ui| {
-                for name in ["DejaVu Sans", "DejaVu Serif", "DejaVu Sans Mono"] {
+                for name in n1ce_layout::font_families() {
                     ui.selectable_value(&mut family, name.to_owned(), name);
                 }
             });
@@ -449,9 +489,13 @@ impl N1ceApp {
             };
             self.layout_dirty |= self.rich.set(&mut model, Value::Family(family));
         }
-        let mut size = current.size;
+        let mut size = if mixed_size { 0. } else { current.size };
         egui::ComboBox::from_id_salt("font-size")
-            .selected_text(format!("{} pt", size))
+            .selected_text(if mixed_size {
+                "Разные".into()
+            } else {
+                format!("{} pt", size)
+            })
             .width(68.0)
             .show_ui(ui, |ui| {
                 for option in [
@@ -461,7 +505,7 @@ impl N1ceApp {
                     ui.selectable_value(&mut size, option, format!("{option}"));
                 }
             });
-        if size != current.size {
+        if size > 0. && (mixed_size || size != current.size) {
             let mut model = EditorModel {
                 editor: &mut self.editor,
                 error: &mut self.error,
@@ -540,7 +584,11 @@ impl N1ceApp {
                 ui.label(RichText::new(&self.status).small());
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let pages = self.plan.as_ref().map_or(0, |p| p.pages.len());
+                let pages = if self.source_view {
+                    self.editor.document.source_pages.len()
+                } else {
+                    self.plan.as_ref().map_or(0, |p| p.pages.len())
+                };
                 let characters: usize = self
                     .editor
                     .document
@@ -560,6 +608,12 @@ impl N1ceApp {
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
         let key = |m, k| ctx.input_mut(|i| i.consume_key(m, k));
+        if key(Modifiers::COMMAND, Key::F) {
+            self.find_panel();
+        }
+        if key(Modifiers::NONE, Key::F9) {
+            self.navigation.open = !self.navigation.open;
+        }
         if key(Modifiers::COMMAND, Key::N) {
             self.request(PendingAction::New, ctx);
             if !self.can_interact() {
@@ -689,6 +743,10 @@ impl N1ceApp {
     }
 
     pub(crate) fn request(&mut self, action: PendingAction, ctx: &egui::Context) {
+        if self.managed {
+            self.workspace_action = Some(action);
+            return;
+        }
         if matches!(action, PendingAction::Quit) && self.worker.is_some() {
             self.close_after_worker = true;
             return;
@@ -702,6 +760,7 @@ impl N1ceApp {
 
     pub(crate) fn perform(&mut self, action: PendingAction, ctx: &egui::Context) {
         match action {
+            PendingAction::FileMenu => self.workspace_action = Some(PendingAction::FileMenu),
             PendingAction::New => {
                 let document = Document {
                     title: "Без названия".into(),
@@ -717,7 +776,6 @@ impl N1ceApp {
                     self.start_open(path);
                 }
             }
-            PendingAction::OpenPath(path) => self.start_open(path),
             PendingAction::Quit => {
                 if self.worker.is_some() {
                     self.close_after_worker = true;
@@ -738,6 +796,7 @@ impl N1ceApp {
                 self.selected_image = None;
                 self.source_view = false;
                 self.source_page = 0;
+                self.source_cache.clear();
                 self.source_texture = None;
                 self.layout_dirty = true;
                 self.plan = None;
@@ -756,7 +815,7 @@ impl N1ceApp {
         }
     }
 
-    fn start_open(&mut self, path: PathBuf) {
+    pub(crate) fn start_open(&mut self, path: PathBuf) {
         if self.worker.is_some() {
             return;
         }
@@ -792,7 +851,7 @@ impl N1ceApp {
         });
     }
 
-    fn poll_worker(&mut self, ctx: &egui::Context) {
+    pub(crate) fn poll_worker(&mut self, ctx: &egui::Context) {
         let result = self.worker.as_ref().and_then(|rx| match rx.try_recv() {
             Ok(result) => Some(result),
             Err(mpsc::TryRecvError::Disconnected) => Some(WorkerResult::Failed(
@@ -812,6 +871,12 @@ impl N1ceApp {
                     self.settings.remember(path.clone());
                     let _ = self.settings.save();
                     self.replace_document(*document, project.then_some(path));
+                    if self.managed && !project && self.editor.document.source_pdf.is_some() {
+                        self.source_view = true;
+                        self.review_on_edit = self.import_report_open;
+                        self.import_report_open = false;
+                        self.tab = Tab::View;
+                    }
                 }
                 WorkerResult::Exported(path) => {
                     self.status = format!("PDF экспортирован: {}", path.display())
@@ -821,12 +886,18 @@ impl N1ceApp {
                         [image.width as usize, image.height as usize],
                         &image.rgba,
                     );
-                    self.source_texture = Some(ctx.load_texture(
+                    let texture = ctx.load_texture(
                         format!("source-page-{page}"),
                         rgba,
                         egui::TextureOptions::LINEAR,
-                    ));
-                    self.status = format!("Исходный PDF · страница {}", page + 1);
+                    );
+                    self.source_cache.retain(|(p, _)| *p != page);
+                    self.source_cache.push_back((page, texture.clone()));
+                    if self.source_cache.len() > 12 {
+                        self.source_cache.pop_front();
+                    }
+                    self.source_texture = Some(texture);
+                    self.status = "Исходный PDF".into();
                 }
                 WorkerResult::Failed(error) => self.error = Some(error),
             }
@@ -880,7 +951,7 @@ impl N1ceApp {
         }
     }
 
-    fn export_pdf(&mut self, ctx: &egui::Context) {
+    pub(crate) fn export_pdf(&mut self, ctx: &egui::Context) {
         if !self
             .editor
             .document
@@ -1134,7 +1205,10 @@ impl N1ceApp {
         let Some(bytes) = self.editor.document.source_pdf.clone() else {
             return;
         };
-        let page = self.source_page;
+        self.render_source_at(self.source_page, bytes);
+    }
+
+    pub(crate) fn render_source_at(&mut self, page: usize, bytes: Arc<Vec<u8>>) {
         let (tx, rx) = mpsc::channel();
         self.worker = Some(rx);
         self.busy = format!("Исходная страница {}…", page + 1);

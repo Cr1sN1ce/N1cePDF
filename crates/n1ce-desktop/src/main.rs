@@ -6,6 +6,20 @@ fn main() -> eframe::Result {
         println!("N1cePDF {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    if arguments.first().is_some_and(|a| a == "--workspace-test") {
+        let Some(output) = arguments.get(1) else {
+            std::process::exit(64);
+        };
+        let paths = arguments[2..]
+            .iter()
+            .map(std::path::PathBuf::from)
+            .collect();
+        if let Err(err) = n1ce_desktop::verify_workspace(std::path::Path::new(output), paths) {
+            eprintln!("{err:#}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     if let Some(index) = arguments.iter().position(|arg| arg == "--table-test") {
         let Some(output) = arguments.get(index + 1) else {
             std::process::exit(64);
@@ -24,8 +38,9 @@ fn main() -> eframe::Result {
     }
     let initial = arguments
         .into_iter()
-        .find(|arg| !arg.to_string_lossy().starts_with('-'))
-        .map(std::path::PathBuf::from);
+        .filter(|arg| !arg.to_string_lossy().starts_with('-'))
+        .map(std::path::PathBuf::from)
+        .collect();
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("N1cePDF")
@@ -58,6 +73,11 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "N1cePDF",
         options,
-        Box::new(move |cc| Ok(Box::new(n1ce_desktop::N1ceApp::new(&cc.egui_ctx, initial)))),
+        Box::new(move |cc| {
+            Ok(Box::new(n1ce_desktop::Workspace::new(
+                &cc.egui_ctx,
+                initial,
+            )))
+        }),
     )
 }

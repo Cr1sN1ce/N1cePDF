@@ -134,6 +134,23 @@ pub struct RenderedPage {
     pub rgba: Vec<u8>,
 }
 
+pub fn render_file_thumbnail(path: &std::path::Path) -> Result<RenderedPage> {
+    with_pdfium(|pdfium| {
+        let doc = pdfium.load_pdf_from_file(path, None)?;
+        let page = doc.pages().get(0)?;
+        let bitmap = page.render_with_config(
+            &PdfRenderConfig::new()
+                .set_target_width(150)
+                .set_maximum_height(190),
+        )?;
+        Ok(RenderedPage {
+            width: bitmap.width() as u32,
+            height: bitmap.height() as u32,
+            rgba: bitmap.as_rgba_bytes(),
+        })
+    })
+}
+
 pub fn render_source_page(bytes: &[u8], page_index: usize, width: u32) -> Result<RenderedPage> {
     if !(16..=8192).contains(&width) {
         return Err(PdfError::InvalidInput(

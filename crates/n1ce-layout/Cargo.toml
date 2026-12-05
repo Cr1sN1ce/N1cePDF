@@ -9,3 +9,4 @@ publish.workspace = true
 n1ce-core = { path = "../n1ce-core" }
 egui = "=0.37.0"
 egui_richedit = "=0.18.1"
+ttf-parser = "0.25.1"

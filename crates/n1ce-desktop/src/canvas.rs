@@ -33,6 +33,19 @@ impl N1ceApp {
                 let size = Vec2::new(plan.size.x + 2.0 * margin, plan.size.y + 48.0);
                 let (surface, _) = ui.allocate_exact_size(size, Sense::hover());
                 let offset = surface.min.to_vec2() + Vec2::new(margin, 24.0);
+                if let Some(index) = self.navigation.page.take()
+                    && let Some(page) = plan.pages.get(index)
+                {
+                    ui.scroll_to_rect(page.rect.translate(offset), Some(egui::Align::TOP));
+                }
+                if let Some(id) = self.navigation.paragraph.take()
+                    && let Some(p) = plan.paragraphs.iter().find(|p| p.id == id)
+                {
+                    ui.scroll_to_rect(
+                        Rect::from_min_size(p.origin + offset, egui::vec2(1., 24.)),
+                        Some(egui::Align::Center),
+                    );
+                }
                 for page in &plan.pages {
                     let rect = page.rect.translate(offset);
                     if self.settings.show_pages {
@@ -407,78 +420,130 @@ impl N1ceApp {
     }
 
     pub(crate) fn source_canvas(&mut self, ui: &mut egui::Ui) {
-        let count = self
-            .editor
-            .document
-            .import_report
-            .pages_total
-            .max(self.editor.document.source_pages.len());
-        ui.horizontal(|ui| {
-            ui.label("Исходный PDF · просмотр для сравнения");
-            if ui
-                .add_enabled(
-                    self.source_page > 0 && self.worker.is_none(),
-                    egui::Button::new("←"),
-                )
-                .clicked()
+        let count = self.editor.document.source_pages.len();
+        if count == 0 {
+            ui.label("Исходные страницы недоступны");
+            return;
+        }
+        let mut target = self.navigation.page.take();
+        ui.horizontal_wrapped(|ui| {
+            for (mode, title) in [(0, "Страница"), (1, "Непрерывно"), (2, "Разворот")]
             {
-                self.source_page -= 1;
-                self.source_texture = None;
-                self.render_source();
+                if ui
+                    .selectable_value(&mut self.source_mode, mode, title)
+                    .changed()
+                {
+                    target = Some(self.source_page);
+                }
             }
-            ui.label(format!("{} / {}", self.source_page + 1, count));
+            ui.separator();
+            if ui.button("⇤").clicked() {
+                target = Some(0);
+            }
+            if ui.button("←").clicked() {
+                target = Some(self.source_page.saturating_sub(1));
+            }
+            let mut number = self.source_page + 1;
             if ui
-                .add_enabled(
-                    self.source_page + 1 < count && self.worker.is_none(),
-                    egui::Button::new("→"),
-                )
-                .clicked()
+                .add(egui::DragValue::new(&mut number).range(1..=count))
+                .changed()
             {
-                self.source_page += 1;
-                self.source_texture = None;
-                self.render_source();
+                target = Some(number - 1);
             }
-            if ui.button("Вернуться к редактированию").clicked() {
-                self.source_view = false;
+            ui.label(format!("/ {count}"));
+            if ui.button("→").clicked() {
+                target = Some((self.source_page + 1).min(count - 1));
+            }
+            if ui.button("⇥").clicked() {
+                target = Some(count - 1);
+            }
+            ui.separator();
+            ui.selectable_value(&mut self.source_fit, 1, "По ширине");
+            ui.selectable_value(&mut self.source_fit, 2, "Целиком");
+            if ui.button("100%").clicked() {
+                self.source_fit = 0;
+                self.source_scale = 1.;
+            }
+            if ui
+                .add(egui::Slider::new(&mut self.source_scale, 0.25..=3.).show_value(false))
+                .changed()
+            {
+                self.source_fit = 0;
+            }
+            if ui.button("Редактировать").clicked() {
+                self.enter_editing();
             }
         });
+        if let Some(p) = target {
+            self.source_page = p;
+        }
+        let columns = if self.source_mode == 2 { 2 } else { 1 };
+        let first = if self.source_mode == 0 {
+            self.source_page
+        } else {
+            0
+        };
+        let last = if self.source_mode == 0 {
+            first + 1
+        } else {
+            count
+        };
+        let available = ui.available_size();
+        let mut missing = None;
+        let mut first_visible = None;
         egui::ScrollArea::both()
-            .id_salt("source-scroll")
+            .id_salt("pdf-original-pages")
             .show(ui, |ui| {
-                if let Some(texture) = &self.source_texture {
-                    let width = self
-                        .editor
-                        .document
-                        .source_pages
-                        .get(self.source_page)
-                        .map_or(650.0, |p| p.width);
-                    let ratio = texture.size_vec2().y / texture.size_vec2().x;
-                    let margin = ((ui.available_width() - width) * 0.5).max(20.0);
-                    let (surface, _) = ui.allocate_exact_size(
-                        Vec2::new(width + 2.0 * margin, width * ratio + 48.0),
-                        Sense::hover(),
-                    );
-                    let rect = Rect::from_min_size(
-                        surface.min + Vec2::new(margin, 24.0),
-                        Vec2::new(width, width * ratio),
-                    );
-                    ui.painter().rect_filled(
-                        rect.translate(Vec2::new(2.0, 4.0)),
-                        1.0,
-                        Color32::from_black_alpha(24),
-                    );
-                    ui.painter().image(
-                        texture.id(),
-                        rect,
-                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
-                } else if self.worker.is_some() {
-                    ui.spinner();
-                } else {
-                    ui.label("Предпросмотр недоступен. Проверьте сообщение об ошибке.");
+                for start in (first..last).step_by(columns) {
+                    ui.horizontal(|ui| {
+                        for index in start..(start + columns).min(last) {
+                            let p = &self.editor.document.source_pages[index];
+                            let width = ((available.x - 24.) / columns as f32 - 8.).max(24.);
+                            let scale = match self.source_fit {
+                                1 => width / p.width,
+                                2 => (width / p.width).min((available.y - 12.).max(24.) / p.height),
+                                _ => self.source_scale * 96. / 72.,
+                            };
+                            let (rect, _) = ui.allocate_exact_size(
+                                Vec2::new(p.width * scale, p.height * scale),
+                                Sense::hover(),
+                            );
+                            if target == Some(index) {
+                                ui.scroll_to_rect(rect, Some(egui::Align::TOP));
+                            }
+                            if !ui.is_rect_visible(rect) {
+                                continue;
+                            }
+                            first_visible.get_or_insert(index);
+                            ui.painter().rect_filled(rect, 0., Color32::WHITE);
+                            if let Some((_, image)) =
+                                self.source_cache.iter().find(|(n, _)| *n == index)
+                            {
+                                ui.painter().image(
+                                    image.id(),
+                                    rect,
+                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.)),
+                                    Color32::WHITE,
+                                );
+                            } else {
+                                missing.get_or_insert(index);
+                            }
+                        }
+                    });
                 }
             });
+        if target.is_none()
+            && let Some(index) = first_visible
+        {
+            self.source_page = index;
+        }
+        if let Some(index) = missing
+            && self.worker.is_none()
+            && self.error.is_none()
+            && let Some(pdf) = self.editor.document.source_pdf.clone()
+        {
+            self.render_source_at(index, pdf);
+        }
     }
 }
 

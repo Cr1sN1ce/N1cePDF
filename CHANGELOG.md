@@ -1,3 +1,7 @@
+## 2.0.0-beta.1
+
+Integrated the Rust editor into the original application. Added a multi-document workspace, Backstage, original-page scrolling, navigation and licensed Windows font matching. This prerelease is undergoing parity and upgrade testing.
+
 # 2.0.0-alpha.1 — Rust preview
 
 - Replaced the Python/Qt runtime with a native Rust workspace and one canonical document model.

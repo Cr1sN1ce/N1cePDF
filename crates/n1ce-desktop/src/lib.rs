@@ -12,3 +12,8 @@ mod preview;
 mod tests;
 
 pub use app::N1ceApp;
+
+mod workspace;
+pub use workspace::{Workspace, verify_workspace};
+mod navigation;
+mod thumbnails;

@@ -16,6 +16,7 @@ New-Item -ItemType Directory -Force $LogDirectory | Out-Null
 $process = $null
 $result = [ordered]@{ status = 'failed'; window_created = $false; responsive = $false; clean_exit = $false; screenshot = $null; error = $null }
 try {
+    $timer = [Diagnostics.Stopwatch]::StartNew()
     $process = Start-Process -FilePath $Executable -ArgumentList ('"{0}"' -f $Pdf) -WorkingDirectory (Split-Path -Parent $Executable) -PassThru `
         -RedirectStandardOutput (Join-Path $LogDirectory 'stdout.log') -RedirectStandardError (Join-Path $LogDirectory 'stderr.log')
     $deadline = [DateTime]::UtcNow.AddSeconds(45)
@@ -27,11 +28,13 @@ try {
     }
     $process.Refresh()
     if ($process.MainWindowHandle -eq [IntPtr]::Zero) { throw 'The application did not create a native window within 45 seconds.' }
+    $result["first_window_ms"] = $timer.ElapsedMilliseconds
     $result.window_created = $true
     Start-Sleep -Seconds 3
     $process.Refresh()
     if ($process.HasExited) { throw "Application exited immediately after window creation (exit $($process.ExitCode))." }
     if (-not $process.Responding) { throw 'The native application window is not responding.' }
+    $result["working_set_bytes_after_three_seconds"] = $process.WorkingSet64
     $result.responsive = $true
     try {
         Add-Type -AssemblyName System.Drawing
@@ -40,6 +43,7 @@ using System;
 using System.Runtime.InteropServices;
 public static class N1cePreviewWindowCapture {
     [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+    [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr window, IntPtr dc, uint flags);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr window, out RECT rectangle);
 }
 '@
@@ -51,7 +55,12 @@ public static class N1cePreviewWindowCapture {
                 $bitmap = New-Object System.Drawing.Bitmap($width, $height)
                 try {
                     $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
-                    try { $graphics.CopyFromScreen($rectangle.Left, $rectangle.Top, 0, 0, $bitmap.Size) }
+                    try {
+                        $dc = $graphics.GetHdc()
+                        try {
+                            if (-not [N1cePreviewWindowCapture]::PrintWindow($process.MainWindowHandle, $dc, 2)) { throw 'PrintWindow failed.' }
+                        } finally { $graphics.ReleaseHdc($dc) }
+                    }
                     finally { $graphics.Dispose() }
                     $screenshot = Join-Path $LogDirectory 'native-window.png'
                     $bitmap.Save($screenshot, [System.Drawing.Imaging.ImageFormat]::Png)

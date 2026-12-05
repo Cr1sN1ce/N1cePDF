@@ -89,8 +89,12 @@ impl N1ceApp {
                     ui.selectable_value(&mut self.settings.theme, Theme::System, "Системная");
                     ui.selectable_value(&mut self.settings.theme, Theme::Light, "Светлая");
                     ui.selectable_value(&mut self.settings.theme, Theme::Dark, "Тёмная");
+                    for (theme,label) in [(Theme::Amoled,"AMOLED"),(Theme::Sepia,"Sepia"),(Theme::Nord,"Nord"),(Theme::Dracula,"Dracula"),(Theme::Catppuccin,"Catppuccin")] {
+                        ui.selectable_value(&mut self.settings.theme,theme,label);
+                    }
                     if old != self.settings.theme { self.settings.apply_theme(ctx); }
                 });
+                ui.checkbox(&mut self.settings.restore_session,"Восстанавливать вкладки при запуске");
                 ui.label("Язык интерфейса: русский");
                 ui.add_space(12.0); ui.separator(); ui.heading("Локальные профили");
                 let profiles: Vec<_> = self.settings.profiles.iter().map(|(id, p)| (id.clone(), p.name.clone())).collect();

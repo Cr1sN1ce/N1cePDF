@@ -2,6 +2,7 @@
 pub use n1ce_core::{Profile, Theme};
 use std::ops::{Deref, DerefMut};
 
+#[derive(Clone)]
 pub struct Settings(pub n1ce_core::Settings, bool);
 
 impl Deref for Settings {
@@ -70,13 +71,37 @@ impl Settings {
         use eframe::egui::{Color32, ThemePreference};
         ctx.set_theme(match self.theme {
             Theme::System => ThemePreference::System,
-            Theme::Light => ThemePreference::Light,
-            Theme::Dark => ThemePreference::Dark,
+            Theme::Light | Theme::Sepia => ThemePreference::Light,
+            Theme::Dark | Theme::Amoled | Theme::Nord | Theme::Dracula | Theme::Catppuccin => {
+                ThemePreference::Dark
+            }
         });
         ctx.all_styles_mut(|style| {
+            type Palette = ([u8; 3], [u8; 3], [u8; 3]);
+            let palette: Option<Palette> = match self.theme {
+                Theme::Amoled => Some(([0, 0, 0], [16, 16, 16], [78, 133, 229])),
+                Theme::Sepia => Some(([245, 236, 214], [230, 218, 190], [142, 100, 56])),
+                Theme::Nord => Some(([46, 52, 64], [59, 66, 82], [94, 129, 172])),
+                Theme::Dracula => Some(([40, 42, 54], [58, 60, 77], [139, 106, 195])),
+                Theme::Catppuccin => Some(([30, 30, 46], [49, 50, 68], [129, 100, 175])),
+                _ => None,
+            };
+            style.visuals = if style.visuals.dark_mode {
+                eframe::egui::Visuals::dark()
+            } else {
+                eframe::egui::Visuals::light()
+            };
+            if let Some((bg, panel, accent)) = palette {
+                let color = |v: [u8; 3]| Color32::from_rgb(v[0], v[1], v[2]);
+                style.visuals.panel_fill = color(bg);
+                style.visuals.window_fill = color(panel);
+                style.visuals.widgets.inactive.bg_fill = color(panel);
+                style.visuals.selection.bg_fill = color(accent);
+            } else {
+                style.visuals.selection.bg_fill = Color32::from_rgb(52, 110, 205);
+            }
             style.spacing.item_spacing = eframe::egui::vec2(8.0, 7.0);
             style.spacing.button_padding = eframe::egui::vec2(10.0, 6.0);
-            style.visuals.selection.bg_fill = Color32::from_rgb(52, 110, 205);
             style.visuals.hyperlink_color = Color32::from_rgb(85, 151, 255);
         });
     }

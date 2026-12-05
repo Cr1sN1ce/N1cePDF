@@ -1,10 +1,10 @@
-N1cePDF 2 Preview — Rust edition
+N1cePDF — Rust edition
 
 Run n1cepdf.exe. Keep the whole folder together, including runtime/ and licenses/.
 Python is not required. The default build includes PDFium and offline OCR with
 English, Russian and Romanian language packs.
 
-The preview uses a separate installation directory from N1cePDF 1.x.
+This beta uses the original N1cePDF installer identity. The portable copy can be run without installing.
 Save an editable project as .n1pdf; export a PDF for sharing. Keep the original
 PDF while checking imported content and review any import warnings.
 

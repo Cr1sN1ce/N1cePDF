@@ -1,17 +1,16 @@
-; ===========================================================================
-;  N1cePDF installer script - Inno Setup 6.3 or newer (needs x64compatible support)
-;
-;  Compile (after the PyInstaller build produced ..\dist\N1cePDF\):
-;      ISCC.exe packaging\N1cePDF.iss
-;  Optional switches:
-;      /DAppPublisher="Your Name or Company"   publisher shown in Settings > Installed apps
-;      /DWithLicensePage                        show a licence page (use once LICENSE is final text)
-;
-;  Output: ..\release\N1cePDF-Setup-1.2.1.exe
-; ===========================================================================
-
 #define AppName      "N1cePDF"
-#define AppVersion   "1.2.1"
+#ifndef AppVersion
+  #define AppVersion "2.0.0-beta.1"
+#endif
+#ifndef StageDir
+  #define StageDir "..\dist-rust\N1cePDF"
+#endif
+#ifndef ReleaseDir
+  #define ReleaseDir "..\release-rust"
+#endif
+#ifndef NumericVersion
+  #define NumericVersion "2.0.0.0"
+#endif
 #define AppExeName   "N1cePDF.exe"
 #define AppGuid      "{{E2E2DFF2-7F7E-450D-A602-53E414E1F1EA}"
 ; Must equal n1cepdf.runtime.APP_USER_MODEL_ID so shortcuts and the running window share one taskbar button.
@@ -26,7 +25,7 @@ AppName={#AppName}
 AppVersion={#AppVersion}
 AppVerName={#AppName} {#AppVersion}
 AppPublisher={#AppPublisher}
-VersionInfoVersion={#AppVersion}.0
+VersionInfoVersion={#NumericVersion}
 VersionInfoProductName={#AppName}
 VersionInfoDescription={#AppName} Setup
 VersionInfoCompany={#AppPublisher}
@@ -58,8 +57,8 @@ LicenseFile=..\LICENSE
 SetupIconFile=..\assets\n1cepdf.ico
 UninstallDisplayIcon={app}\{#AppExeName}
 UninstallDisplayName={#AppName}
-OutputDir=..\release
-OutputBaseFilename=N1cePDF-Setup-{#AppVersion}
+OutputDir={#ReleaseDir}
+OutputBaseFilename=N1cePDF-Setup-{#AppVersion}-win-x64
 
 ; --- packaging ---
 Compression=lzma2/ultra64
@@ -80,10 +79,7 @@ Name: "startmenuicon"; Description: "Create a &Start Menu shortcut"; GroupDescri
 Name: "fileassoc"; Description: "Offer N1cePDF in the ""Open with"" list for .pdf files (does not change your default PDF app)"; GroupDescription: "File types:"; Flags: unchecked
 
 [Files]
-; Everything under dist\N1cePDF comes from the PyInstaller build (no .venv, caches or test files).
-Source: "..\dist\N1cePDF\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 ; Created only when the matching task is ticked. Both use the icon embedded in the installed executable.
@@ -109,23 +105,3 @@ Root: HKA; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueNa
 [Run]
 ; Final page checkbox "Launch N1cePDF" - ticked by default (no "unchecked" flag), skipped in silent installs.
 Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
-
-[Code]
-// Uninstall removes the program files, shortcuts and registry entries it created. It never touches the
-// user's PDF documents. Personal data (recent-files list, settings, logs) is kept unless the user says yes.
-procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
-begin
-  if CurUninstallStep = usPostUninstall then
-  begin
-    if not UninstallSilent then
-    begin
-      if MsgBox('Also delete your N1cePDF settings, recent-files list and log files?' + #13#10 + #13#10 +
-                'Your PDF documents are never deleted.',
-                mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
-      begin
-        DelTree(ExpandConstant('{userappdata}\{#AppName}'), True, True, True);
-        DelTree(ExpandConstant('{localappdata}\{#AppName}'), True, True, True);
-      end;
-    end;
-  end;
-end;

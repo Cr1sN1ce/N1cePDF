@@ -470,7 +470,9 @@ fn extract_native(
         let family = character.font_name();
         let family = family
             .split_once('+')
-            .filter(|(prefix, _)| prefix.len() == 6)
+            .filter(|(prefix, _)| {
+                prefix.len() == 6 && prefix.bytes().all(|ch| ch.is_ascii_uppercase())
+            })
             .map(|(_, name)| name)
             .unwrap_or(&family);
         let mut style = TextStyle {

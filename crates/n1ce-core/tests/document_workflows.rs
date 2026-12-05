@@ -527,3 +527,51 @@ fn older_profiles_and_import_reports_receive_additive_defaults() {
     settings.profile_mut().ocr_mode = "unknown".into();
     assert!(settings.validate().is_err());
 }
+
+#[test]
+fn legacy_recent_list_migrates_without_changing_its_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let json = br#"["b.pdf","a.pdf","b.pdf"]"#;
+    std::fs::write(dir.path().join("recent.json"), json).unwrap();
+    let path = dir.path().join("settings.json");
+    let settings = n1ce_core::Settings::load(&path).unwrap();
+    assert_eq!(
+        settings.recent_files,
+        vec![std::path::PathBuf::from("b.pdf"), "a.pdf".into()]
+    );
+    settings.save(&path).unwrap();
+    assert_eq!(std::fs::read(dir.path().join("recent.json")).unwrap(), json);
+    assert_eq!(n1ce_core::Settings::load(path).unwrap(), settings);
+}
+
+#[test]
+fn inserting_and_deleting_across_spans_keeps_logical_cells_and_undo() {
+    use n1ce_core::{TableAxis, TableEdit};
+    let mut editor = n1ce_core::Editor::default();
+    let at = editor.selection.focus;
+    editor
+        .transact("table", |d| d.insert_table(at, 3, 3))
+        .unwrap();
+    let cells = editor.document.tables[0].cells.clone();
+    editor
+        .transact("vertical span", |d| {
+            d.merge_table_cells(cells[0].paragraph, cells[3].paragraph)
+        })
+        .unwrap();
+    let original = editor.document.clone();
+    editor
+        .transact("insert row", |d| {
+            d.edit_table_axis(cells[1].paragraph, TableAxis::Row, TableEdit::InsertAfter)
+        })
+        .unwrap();
+    assert_eq!(editor.document.tables[0].cells[0].row_span, 3);
+    assert_eq!(editor.document.tables[0].rows, 4);
+    editor
+        .transact("delete column", |d| {
+            d.edit_table_axis(cells[1].paragraph, TableAxis::Column, TableEdit::Delete)
+        })
+        .unwrap();
+    assert_eq!(editor.document.tables[0].columns.len(), 2);
+    assert!(editor.undo() && editor.undo());
+    assert_eq!(editor.document, original);
+}

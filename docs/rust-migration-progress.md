@@ -1,6 +1,6 @@
 # Rust migration progress
 
-Working branch: `feature/rust-full-migration`, based on `e64c0f7`.
+Working branch: `migration/rust-2.0` in the original Python project.
 
 ## Editor Foundation
 
@@ -25,3 +25,11 @@ connected by a row span together when they fit, and paginates taller groups at
 text line boundaries. Table spans are saved in the project and editable PDF
 attachment. Borderless and ambiguous source layouts retain their text and source
 review. The PDF export does not reproduce the source accessibility tag tree.
+
+## Consolidated beta
+
+Python checkpoint 23c2cee includes the previously uncommitted tagged editor and project fixes. Integration merge 729dd0e connects its history to Rust cdf20ae. Both codebases remain available for comparison. The Windows build entry point stages the native application and retains the original installer identity.
+
+The native shell now owns document tabs, per-tab editors and history, file selection, Backstage, recent and pinned files, session restoration, licensed Windows font matching, original PDF scrolling and a bounded page cache. Use the matrix for the remaining acceptance gaps, particularly tagged export, forms and PDF page operations. The beta is not a stable parity release.
+
+The packaged table journey opens the 5-page report and 7-page assignment locally and detects 7 and 8 ruled tables. A 100-line cell spans two pages in each document. Workspace testing exercises actual PDFium textures for every original page, tab switching, duplicate-open detection, and retained undo. The report resolves Consolas, Georgia and Segoe UI to system files; the assignment's Liberation families currently fall back to DejaVu. No personal PDF is tracked.

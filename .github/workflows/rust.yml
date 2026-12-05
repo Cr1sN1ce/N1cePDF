@@ -2,7 +2,7 @@ name: Rust desktop
 
 on:
   push:
-    branches: [rewrite/rust-v2]
+    branches: [migration/rust-2.0]
     paths:
       - 'crates/**'
       - 'Cargo.toml'
@@ -12,6 +12,7 @@ on:
       - 'assets/n1cepdf.ico'
       - 'build-rust-windows.ps1'
       - 'packaging/rust/**'
+      - 'packaging/N1cePDF.iss'
       - '.github/workflows/rust.yml'
   pull_request:
     paths:
@@ -23,6 +24,7 @@ on:
       - 'assets/n1cepdf.ico'
       - 'build-rust-windows.ps1'
       - 'packaging/rust/**'
+      - 'packaging/N1cePDF.iss'
       - '.github/workflows/rust.yml'
   workflow_dispatch:
 
@@ -77,12 +79,12 @@ jobs:
 
       - name: Verify native Windows window
         run: |
-          ./packaging/rust/test-native-window.ps1 -Executable ./dist-rust/N1cePDF-2Preview/n1cepdf.exe -Pdf ./build/rust/logs/portable-self-test/editable-document.pdf -LogDirectory ./build/rust/logs/native-window
+          ./packaging/rust/test-native-window.ps1 -Executable ./dist-rust/N1cePDF/n1cepdf.exe -Pdf ./build/rust/logs/portable-self-test/editable-document.pdf -LogDirectory ./build/rust/logs/native-window
 
       - name: Upload Windows application packages
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: N1cePDF-2Preview-Windows-x64
+          name: N1cePDF-Windows-x64
           path: |
             release-rust/*.exe
             release-rust/*.zip
@@ -95,7 +97,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: N1cePDF-2Preview-Windows-logs
+          name: N1cePDF-Windows-logs
           path: build/rust/logs/
           if-no-files-found: ignore
           retention-days: 30

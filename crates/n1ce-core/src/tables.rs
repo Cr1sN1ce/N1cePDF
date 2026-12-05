@@ -22,6 +22,18 @@ fn invalid() -> CoreError {
     CoreError::InvalidDocument("Invalid table structure or selection".into())
 }
 
+#[derive(Clone, Copy)]
+pub enum TableAxis {
+    Row,
+    Column,
+}
+
+#[derive(Clone, Copy)]
+pub enum TableEdit {
+    InsertAfter,
+    Delete,
+}
+
 impl Document {
     pub(crate) fn validate_tables(&self) -> Result<()> {
         if self.tables.is_empty() {
@@ -252,6 +264,136 @@ impl Document {
         self.tables[table_index] = table;
         Ok(Position {
             paragraph,
+            offset: 0,
+        })
+    }
+}
+
+impl Document {
+    pub fn edit_table_axis(
+        &mut self,
+        paragraph: u64,
+        axis: TableAxis,
+        edit: TableEdit,
+    ) -> Result<Position> {
+        let t = self
+            .tables
+            .iter()
+            .position(|t| t.cells.iter().any(|c| c.paragraph == paragraph))
+            .ok_or_else(invalid)?;
+        let mut table = self.tables[t].clone();
+        let selected = table
+            .cells
+            .iter()
+            .find(|c| c.paragraph == paragraph)
+            .ok_or_else(invalid)?;
+        let (index, span, length, limit) = match axis {
+            TableAxis::Row => (selected.row, selected.row_span, table.rows, 4096),
+            TableAxis::Column => (
+                selected.column,
+                selected.column_span,
+                table.columns.len(),
+                64,
+            ),
+        };
+        let inserting = matches!(edit, TableEdit::InsertAfter);
+        if (inserting && length >= limit) || (!inserting && length <= 1) {
+            return Err(invalid());
+        }
+        let boundary = if inserting { index + span } else { index };
+        let start = self.validate_position(Position {
+            paragraph: table.cells[0].paragraph,
+            offset: 0,
+        })?;
+        let old_len = table.cells.len();
+        let mut paragraphs: HashMap<_, _> = self.paragraphs[start..start + old_len]
+            .iter()
+            .map(|p| (p.id, p.clone()))
+            .collect();
+        table.cells.retain_mut(|c| {
+            let (origin, extent) = match axis {
+                TableAxis::Row => (&mut c.row, &mut c.row_span),
+                TableAxis::Column => (&mut c.column, &mut c.column_span),
+            };
+            if inserting {
+                if *origin >= boundary {
+                    *origin += 1;
+                } else if *origin + *extent > boundary {
+                    *extent += 1;
+                }
+            } else if *origin > boundary {
+                *origin -= 1;
+            } else if *origin + *extent > boundary {
+                if *extent == 1 {
+                    return false;
+                }
+                *extent -= 1;
+            }
+            true
+        });
+        match axis {
+            TableAxis::Row => table.rows = if inserting { length + 1 } else { length - 1 },
+            TableAxis::Column => {
+                if inserting {
+                    let w = table.columns[index];
+                    table.columns.insert(boundary, w);
+                } else {
+                    table.columns.remove(index);
+                }
+                let sum: f32 = table.columns.iter().sum();
+                for w in &mut table.columns {
+                    *w /= sum;
+                }
+            }
+        }
+        if inserting {
+            let count = match axis {
+                TableAxis::Row => table.columns.len(),
+                TableAxis::Column => table.rows,
+            };
+            let mut covered = vec![false; count];
+            for cell in &table.cells {
+                let (a, n, b, m) = match axis {
+                    TableAxis::Row => (cell.row, cell.row_span, cell.column, cell.column_span),
+                    TableAxis::Column => (cell.column, cell.column_span, cell.row, cell.row_span),
+                };
+                if (a..a + n).contains(&boundary) {
+                    covered[b..b + m].fill(true);
+                }
+            }
+            for (other, _) in covered.iter().enumerate().filter(|(_, used)| !**used) {
+                let (row, column) = match axis {
+                    TableAxis::Row => (boundary, other),
+                    TableAxis::Column => (other, boundary),
+                };
+                let id = self.alloc_id();
+                paragraphs.insert(id, Paragraph::new(id, ""));
+                table.cells.push(TableCell {
+                    paragraph: id,
+                    row,
+                    column,
+                    row_span: 1,
+                    column_span: 1,
+                });
+            }
+        }
+        table.cells.sort_by_key(|c| (c.row, c.column));
+        let next = table
+            .cells
+            .iter()
+            .find(|c| c.paragraph == paragraph)
+            .unwrap_or(&table.cells[0])
+            .paragraph;
+        self.paragraphs.splice(
+            start..start + old_len,
+            table
+                .cells
+                .iter()
+                .map(|c| paragraphs.remove(&c.paragraph).expect("validated cell")),
+        );
+        self.tables[t] = table;
+        Ok(Position {
+            paragraph: next,
             offset: 0,
         })
     }

@@ -300,6 +300,8 @@ fn render_real_desktop_preview() -> Result<()> {
                 ),
                 egui::TextureOptions::LINEAR,
             ));
+            app.source_cache
+                .push_back((0, app.source_texture.clone().unwrap()));
             app.source_view = true;
             app.tab = Tab::View;
             for frame in 8..12 {

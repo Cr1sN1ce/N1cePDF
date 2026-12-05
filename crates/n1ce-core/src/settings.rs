@@ -11,6 +11,11 @@ pub enum Theme {
     System,
     Light,
     Dark,
+    Amoled,
+    Sepia,
+    Nord,
+    Dracula,
+    Catppuccin,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -50,6 +55,8 @@ pub struct Settings {
     pub zoom: f32,
     pub show_pages: bool,
     pub recent_files: Vec<PathBuf>,
+    pub pinned_files: Vec<PathBuf>,
+    pub session_files: Vec<PathBuf>,
 }
 
 impl Default for Settings {
@@ -65,6 +72,8 @@ impl Default for Settings {
             zoom: 1.0,
             show_pages: true,
             recent_files: vec![],
+            pinned_files: vec![],
+            session_files: vec![],
         }
     }
 }
@@ -118,13 +127,24 @@ impl Settings {
     /// Missing files use defaults. Malformed files return an error and are not
     /// silently overwritten, so the application can report and preserve them.
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
         match std::fs::read(path) {
             Ok(bytes) => {
                 let settings: Self = serde_json::from_slice(&bytes)?;
                 settings.validate()?;
                 Ok(settings)
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let mut settings = Self::default();
+                if let Ok(bytes) = std::fs::read(path.with_file_name("recent.json"))
+                    && let Ok(paths) = serde_json::from_slice::<Vec<PathBuf>>(&bytes)
+                {
+                    for path in paths.into_iter().rev() {
+                        settings.add_recent(path);
+                    }
+                }
+                Ok(settings)
+            }
             Err(error) => Err(error.into()),
         }
     }

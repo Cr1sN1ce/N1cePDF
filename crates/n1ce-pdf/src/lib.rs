@@ -13,7 +13,9 @@ pub use export::{export_pdf, export_pdf_bytes};
 pub use import::{ImportOptions, OcrMode, import_pdf, import_pdf_bytes};
 pub use ocr::discover_ocr_languages;
 pub use runtime::{PdfInspection, inspect_pdf};
-pub use runtime::{RenderedPage, extract_pdf_text, render_source_page, runtime_available};
+pub use runtime::{
+    RenderedPage, extract_pdf_text, render_file_thumbnail, render_source_page, runtime_available,
+};
 
 use thiserror::Error;
 

@@ -1,4 +1,4 @@
-# Windows packaging for the Rust preview
+# Windows packaging for the Rust beta
 
 Prerequisites: Windows x64, Rust/rustup with the Visual Studio C++ Build Tools,
 7-Zip, and Inno Setup 6.3 or newer. The script installs the pinned Rust 1.100.1
@@ -25,25 +25,22 @@ does not launch a desktop window or install the resulting application.
 
 ## Outputs
 
-For version `2.0.0-alpha.1`:
+For version `2.0.0-beta.1`:
 
-- `release-rust/N1cePDF-2Preview-2.0.0-alpha.1-win-x64-portable.zip`
-- `release-rust/N1cePDF-2Preview-Setup-2.0.0-alpha.1-win-x64.exe`
+- `release-rust/N1cePDF-2.0.0-beta.1-win-x64-portable.zip`
+- `release-rust/N1cePDF-Setup-2.0.0-beta.1-win-x64.exe`
 - `release-rust/SHA256SUMS.txt`
 - Verification logs and synthetic documents under `build/rust/logs/`.
 
-The portable ZIP contains a single `N1cePDF-2Preview` folder with `n1cepdf.exe`,
+The portable ZIP contains a single `N1cePDF` folder with `n1cepdf.exe`,
 the icon, build metadata, notices, license files, `runtime/pdfium/` and
 `runtime/ocr/`. Keep the folder together. There is no Python interpreter.
 
-The installer uses a unique preview application ID and defaults to
-`%LOCALAPPDATA%\Programs\N1cePDF-2Preview`. It requests no elevation, makes no
-PDF file association, does not start the app automatically, and does not remove
-user documents or preferences during uninstall.
+The installer reuses the original N1cePDF AppId, directory selection, optional PDF association and shortcut identity. Existing preferences and user files remain in place. Verify installation and upgrades only in a disposable Windows account or VM.
 
 ## CI acceptance gates
 
-`.github/workflows/rust.yml` builds on `rewrite/rust-v2` pushes and relevant pull
+`.github/workflows/rust.yml` builds on `migration/rust-2.0` pushes and relevant pull
 requests. It requires:
 
 1. Formatting and locked workspace tests.
@@ -55,7 +52,17 @@ The native window test attempts a screenshot but does not fail solely because
 screen capture is unavailable. It only closes the process it started.
 
 Installer verification is opt-in locally (`-VerifyInstaller`) and refuses to run
-if the same preview is already installed for the current account. Use a disposable
+if N1cePDF is already installed for the current account. Use a disposable
 test account. The workflow publishes build artifacts and logs, **not a GitHub
 release**. Packaging scripts passing syntax checks does not establish that a
 Windows build or installer has passed; use the corresponding CI result.
+
+## Verify an upgrade from 1.2.1
+
+In a disposable Windows user account or VM with neither N1cePDF nor its preferences installed, run:
+
+```powershell
+.\packaging\rust\test-installer.ps1 -PreviousInstaller .\release\N1cePDF-Setup-1.2.1.exe -Installer .\release-rust\N1cePDF-Setup-2.0.0-beta.1-win-x64.exe -LogDirectory .\build\rust\logs\upgrade
+```
+
+The test installs the original package into a unique temporary directory and runs the beta without a directory override. It checks the original uninstall key, previous path, version change, project and preference sentinels, installed executable, and uninstall. The test account can be discarded afterward.

@@ -72,8 +72,7 @@ visual check of the real widget tree for layout changes.
 User PDFs are private test inputs kept outside this repository. Commit generated
 fixtures and synthetic test outcomes only. Windows package checks must run against the
 staged/installed executable without developer runtime environment variables.
-Preview builds have a separate installation identity and never replace the stable
-installation as a side effect.
+The installer shares the original N1cePDF identity. Test upgrades only in a disposable Windows account or VM.
 
 ## Reporting
 

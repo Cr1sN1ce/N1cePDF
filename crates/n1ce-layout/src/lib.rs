@@ -13,7 +13,7 @@ use n1ce_core::{ImagePlacement, PageSettings, TextStyle};
 use std::sync::Arc;
 
 pub use flow::layout_document;
-pub use fonts::{font_data, install_fonts, resolve_font_key};
+pub use fonts::{font_data, font_families, install_fonts, resolve_font_key};
 
 pub const PAGE_GAP: f32 = 24.0;
 pub const CANVAS_MARGIN: f32 = 24.0;

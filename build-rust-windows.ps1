@@ -21,7 +21,7 @@ $targetTriple = 'x86_64-pc-windows-msvc'
 $buildDirectory = Join-Path $repositoryRoot 'build/rust'
 $logDirectory = Join-Path $buildDirectory 'logs'
 $runtimeDirectory = Join-Path $buildDirectory 'runtime'
-$stageDirectory = Join-Path $repositoryRoot 'dist-rust/N1cePDF-2Preview'
+$stageDirectory = Join-Path $repositoryRoot 'dist-rust/N1cePDF'
 $releaseDirectory = Join-Path $repositoryRoot 'release-rust'
 New-Item -ItemType Directory -Force $buildDirectory, $logDirectory, $releaseDirectory | Out-Null
 $cargo = (Get-Command cargo.exe -ErrorAction Stop).Source
@@ -89,8 +89,12 @@ foreach ($name in @('RUSTFLAGS', 'N1CEPDF_PDFIUM', 'N1CEPDF_TESSERACT', 'TESSDAT
 }
 Push-Location $repositoryRoot
 try {
-    Invoke-Checked $rustup @('toolchain', 'install', $rustVersion, '--profile', 'minimal') 'rustup.log'
-    Invoke-Checked $rustup @('target', 'add', '--toolchain', $rustVersion, $targetTriple) 'rust-target.log'
+    if (-not (& $rustup toolchain list | Select-String -SimpleMatch "$rustVersion-")) {
+        Invoke-Checked $rustup @('toolchain', 'install', $rustVersion, '--profile', 'minimal') 'rustup.log'
+    }
+    if ($targetTriple -notin @(& $rustup target list --installed --toolchain $rustVersion)) {
+        Invoke-Checked $rustup @('target', 'add', '--toolchain', $rustVersion, $targetTriple) 'rust-target.log'
+    }
     $metadataLines = & $cargo "+$rustVersion" metadata --no-deps --locked --format-version 1
     if ($LASTEXITCODE -ne 0) { throw 'Could not read workspace metadata.' }
     $metadata = ($metadataLines -join "`n") | ConvertFrom-Json
@@ -124,7 +128,7 @@ try {
     if (Test-Path -LiteralPath $stageDirectory) { Remove-Item -LiteralPath $stageDirectory -Recurse -Force }
     New-Item -ItemType Directory -Force $stageDirectory, (Join-Path $stageDirectory 'licenses/fonts') | Out-Null
     $builtExe = Join-Path $metadata.target_directory "$targetTriple/release/n1cepdf.exe"
-    Copy-Item -LiteralPath $builtExe -Destination $stageDirectory
+    Copy-Item -LiteralPath $builtExe -Destination (Join-Path $stageDirectory "N1cePDF.exe")
     Copy-Item -LiteralPath $runtimeDirectory -Destination (Join-Path $stageDirectory 'runtime') -Recurse
     Copy-Item -LiteralPath (Join-Path $repositoryRoot 'assets/n1cepdf.ico') -Destination $stageDirectory
     Copy-Item -LiteralPath (Join-Path $repositoryRoot 'LICENSE') -Destination $stageDirectory
@@ -163,7 +167,7 @@ try {
         $relative = $_.FullName.Substring($baseLength).Replace('\', '/')
         '{0}  {1}' -f (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant(), $relative
     } | Set-Content -LiteralPath $stageChecksums -Encoding ASCII
-    $portableZip = Join-Path $releaseDirectory "N1cePDF-2Preview-$version-win-x64-portable.zip"
+    $portableZip = Join-Path $releaseDirectory "N1cePDF-$version-win-x64-portable.zip"
     Compress-Archive -LiteralPath $stageDirectory -DestinationPath $portableZip -Force
 
     $installerPath = $null
@@ -177,8 +181,8 @@ try {
             }
         }
         if (-not $Iscc -or -not (Test-Path -LiteralPath $Iscc)) { throw 'Inno Setup 6.3 or newer is required. Pass -Iscc or use -SkipInstaller.' }
-        Invoke-Checked $Iscc @("/DAppVersion=$version", "/DNumericVersion=$numericVersion", "/DStageDir=$stageDirectory", "/DReleaseDir=$releaseDirectory", (Join-Path $repositoryRoot 'packaging/rust/N1cePDF-Preview.iss')) 'inno-setup.log'
-        $installerPath = Join-Path $releaseDirectory "N1cePDF-2Preview-Setup-$version-win-x64.exe"
+        Invoke-Checked $Iscc @("/DAppVersion=$version", "/DNumericVersion=$numericVersion", "/DStageDir=$stageDirectory", "/DReleaseDir=$releaseDirectory", (Join-Path $repositoryRoot 'packaging/N1cePDF.iss')) 'inno-setup.log'
+        $installerPath = Join-Path $releaseDirectory "N1cePDF-Setup-$version-win-x64.exe"
         if (-not (Test-Path -LiteralPath $installerPath)) { throw 'Inno Setup did not produce the expected installer.' }
         if ($VerifyInstaller) {
             & (Join-Path $repositoryRoot 'packaging/rust/test-installer.ps1') -Installer $installerPath -LogDirectory (Join-Path $logDirectory 'installer')
