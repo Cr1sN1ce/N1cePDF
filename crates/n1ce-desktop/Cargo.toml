@@ -1,0 +1,29 @@
+[package]
+name = "n1ce-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Native Rust desktop editor for N1cePDF"
+
+[[bin]]
+name = "n1cepdf"
+path = "src/main.rs"
+
+[dependencies]
+n1ce-core = { path = "../n1ce-core" }
+n1ce-layout = { path = "../n1ce-layout" }
+n1ce-pdf = { path = "../n1ce-pdf" }
+anyhow = "1"
+eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+egui_richedit = "=0.18.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rfd = { version = "0.17", default-features = false, features = ["xdg-portal", "pollster"] }
+arboard = { version = "3", features = ["image-data"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff"] }
+
+[dev-dependencies]
+tempfile = "3"
+egui-wgpu = "0.37"
+pollster = "0.4"
