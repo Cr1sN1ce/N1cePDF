@@ -5,6 +5,7 @@ mod export;
 mod import;
 mod ocr;
 mod runtime;
+mod table_import;
 #[cfg(test)]
 mod tests;
 
@@ -52,3 +53,5 @@ impl From<image::ImageError> for PdfError {
 
 pub(crate) const PROJECT_ATTACHMENT: &str = "N1cePDF-editable-document.n1pdf";
 pub(crate) const PROJECT_MAGIC: &[u8] = b"N1CEPDF-EDITABLE-1\n";
+
+pub(crate) const PROJECT_TABLE_MAGIC: &[u8] = b"N1CEPDF-EDITABLE-2\n";

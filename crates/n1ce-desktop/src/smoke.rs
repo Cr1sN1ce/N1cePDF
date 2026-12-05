@@ -235,3 +235,165 @@ fn run(directory: &Path) -> Result<serde_json::Value> {
         "output_directory": directory
     }))
 }
+
+/// Private acceptance entry point. The report contains counts, not source text.
+pub fn table_files(directory: &Path, inputs: &[std::ffi::OsString]) -> bool {
+    let result = (|| -> Result<Vec<serde_json::Value>> {
+        std::fs::create_dir_all(directory)?;
+        ensure!(!inputs.is_empty(), "Provide at least one source PDF");
+        let mut results = Vec::new();
+        for (i, file) in inputs.iter().enumerate() {
+            let source = std::path::PathBuf::from(file);
+            let before = std::fs::read(&source)?;
+            let ctx = egui::Context::default();
+            let mut app = N1ceApp::new(&ctx, Some(source.clone()));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+            loop {
+                frame(&ctx, &mut app, vec![]);
+                if app.editor.document.source_pdf.is_some() {
+                    break;
+                }
+                ensure!(
+                    std::time::Instant::now() < deadline,
+                    "Source import timed out"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            app.import_report_open = false;
+            let imported = app.editor.document.tables.len();
+            let imported_merges = app
+                .editor
+                .document
+                .tables
+                .iter()
+                .flat_map(|t| &t.cells)
+                .filter(|c| c.row_span > 1 || c.column_span > 1)
+                .count();
+            let last = app.editor.document.last_position();
+            let at = if app.editor.document.table_for(last.paragraph).is_none() {
+                last
+            } else {
+                app.editor.document.first_position()
+            };
+            let anchor = app
+                .editor
+                .transact("Insert test table", |doc| doc.insert_table(at, 3, 3))?;
+            let end = app
+                .editor
+                .document
+                .table_for(anchor.paragraph)
+                .unwrap()
+                .cells[4]
+                .paragraph;
+            let merged = app.editor.transact("Merge test cells", |doc| {
+                doc.merge_table_cells(anchor.paragraph, end)
+            })?;
+            ensure!(imported > 0, "No existing table imported");
+            ensure!(
+                app.editor
+                    .document
+                    .table_for(merged.paragraph)
+                    .unwrap()
+                    .cells[0]
+                    .row_span
+                    == 2,
+                "The new merged cell did not retain its span"
+            );
+            let table = &app.editor.document.tables[0];
+            let width = |cell: &n1ce_core::TableCell| {
+                table.columns[cell.column..cell.column + cell.column_span]
+                    .iter()
+                    .sum::<f32>()
+            };
+            let imported_cell = table
+                .cells
+                .iter()
+                .max_by(|a, b| width(a).total_cmp(&width(b)))
+                .context("Imported table has no cells")?
+                .paragraph;
+            let at = Position {
+                paragraph: imported_cell,
+                offset: app
+                    .editor
+                    .document
+                    .paragraph(imported_cell)
+                    .unwrap()
+                    .char_len(),
+            };
+            let sel = Selection::caret(at);
+            app.editor.set_selection(sel)?;
+            app.rich.select(rich_selection(sel));
+            frame(&ctx, &mut app, vec![]);
+            let lines = (0..100)
+                .map(|i| format!("N1CEline{i:03}."))
+                .collect::<Vec<_>>();
+            frame(
+                &ctx,
+                &mut app,
+                vec![Event::Paste(format!("\n{}", lines.join("\n")))],
+            );
+            let edited = app
+                .editor
+                .document
+                .paragraph(imported_cell)
+                .context("Missing cell")?
+                .text();
+            ensure!(
+                lines.iter().all(|line| edited.contains(line)),
+                "Editor did not apply the entire paste to one cell ({} characters, {:?})",
+                edited.len(),
+                app.error
+            );
+            let plan = app.plan.as_ref().context("Missing table layout")?;
+            let cell_pages: std::collections::BTreeSet<_> = plan
+                .text
+                .iter()
+                .filter(|r| r.text.contains("N1CEline"))
+                .map(|r| r.page)
+                .collect();
+            ensure!(
+                cell_pages.len() > 1,
+                "Expanded cell did not paginate: source tables {imported}, document pages {}, matched pages {:?}",
+                plan.pages.len(),
+                cell_pages
+            );
+            let project = directory.join(format!("table-{}.n1pdf", i + 1));
+            n1ce_core::save_project(&app.editor.document, &project)?;
+            ensure!(
+                n1ce_core::load_project(&project)?.tables == app.editor.document.tables,
+                "Project reload lost merged cells"
+            );
+            let name = directory.join(format!("table-{}.pdf", i + 1));
+            n1ce_pdf::export_pdf(&name, &app.editor.document, plan)?;
+            let pdf = std::fs::read(name)?;
+            let searchable = n1ce_pdf::extract_pdf_text(&pdf)?;
+            ensure!(
+                lines
+                    .iter()
+                    .all(|line| searchable.matches(line).count() == 1),
+                "Export lost or duplicated cell text"
+            );
+            let reopened =
+                n1ce_pdf::import_pdf_bytes(&pdf, "Reopen", &n1ce_pdf::ImportOptions::default())?;
+            ensure!(
+                reopened.tables == app.editor.document.tables,
+                "Reopen lost table structure"
+            );
+            ensure!(before == std::fs::read(&source)?, "Source PDF changed");
+            results.push(serde_json::json!({"document":i+1,"imported_tables":imported,
+                "imported_merged_cells":imported_merges,"cell_pages":cell_pages.len(),"export_pages":plan.pages.len()}));
+        }
+        Ok(results)
+    })();
+    match result {
+        Ok(results) => std::fs::write(
+            directory.join("table-test.json"),
+            serde_json::to_vec_pretty(&results).unwrap(),
+        )
+        .is_ok(),
+        Err(error) => {
+            let _ = std::fs::write(directory.join("table-test-error.txt"), format!("{error:#}"));
+            false
+        }
+    }
+}

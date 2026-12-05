@@ -340,3 +340,44 @@ fn exported_pdf_never_hides_original_pdf_or_deleted_assets() {
     );
     assert_editable_content_equal(&reopened, &document);
 }
+
+#[test]
+fn table_merge_spans_pages_and_roundtrips_editable_cells() {
+    use n1ce_core::{Position, Selection};
+
+    let mut document = Document::with_text("Before the table");
+    let first = document
+        .insert_table(document.first_position(), 3, 3)
+        .unwrap();
+    let cells = document.tables[0].cells.clone();
+    for (index, cell) in cells.iter().enumerate() {
+        let at = Position {
+            paragraph: cell.paragraph,
+            offset: 0,
+        };
+        document
+            .replace_inline(Selection::caret(at), &format!("Cell {index}"), None)
+            .unwrap();
+    }
+    let merged = document
+        .merge_table_cells(first.paragraph, cells[4].paragraph)
+        .unwrap();
+    let value: String = (0..88).map(|i| format!("Table line {i:03}\n")).collect();
+    document
+        .replace_inline(Selection::caret(merged), &value, None)
+        .unwrap();
+    document.validate().unwrap();
+    let plan = layout(&document);
+    assert!(plan.pages.len() >= 2);
+    assert!(plan.table_cells.iter().any(|c| c.page > 0));
+    let bytes = export_pdf_bytes(&document, &plan).unwrap();
+    let text = extract_pdf_text(&bytes).unwrap();
+    for i in 0..88 {
+        assert_eq!(text.matches(&format!("Table line {i:03}")).count(), 1);
+    }
+    let reopened = import_pdf_bytes(&bytes, "Table", &native_options()).unwrap();
+    assert_eq!(reopened.tables, document.tables);
+    assert_eq!(reopened.tables[0].cells[0].column_span, 2);
+    assert_eq!(reopened.tables[0].cells[0].row_span, 2);
+    assert_editable_content_equal(&reopened, &document);
+}

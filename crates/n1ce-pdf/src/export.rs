@@ -1,5 +1,5 @@
 use crate::{
-    PROJECT_ATTACHMENT, PROJECT_MAGIC, PdfError, Result,
+    PROJECT_ATTACHMENT, PROJECT_MAGIC, PROJECT_TABLE_MAGIC, PdfError, Result,
     runtime::{visual_fingerprint, with_pdfium},
 };
 use krilla::{
@@ -17,6 +17,7 @@ use krilla::{
 };
 use n1ce_core::{Document, ImagePlacement, ImportReport, Inline, PageImportReport};
 use n1ce_layout::{LayoutPlan, PlacedImage, font_data};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::Write,
@@ -49,6 +50,15 @@ pub fn export_pdf_bytes(document: &Document, layout: &LayoutPlan) -> Result<Vec<
     }
     let mut page_text = vec![Vec::new(); layout.pages.len()];
     let mut page_images = vec![Vec::new(); layout.pages.len()];
+    let mut page_cells = vec![Vec::new(); layout.pages.len()];
+    for cell in &layout.table_cells {
+        page_cells
+            .get_mut(cell.page)
+            .ok_or_else(|| {
+                PdfError::Export("A table cell is assigned to a nonexistent page".into())
+            })?
+            .push(cell);
+    }
     if layout
         .pages
         .iter()
@@ -128,6 +138,25 @@ pub fn export_pdf_bytes(document: &Document, layout: &LayoutPlan) -> Result<Vec<
         let mut annotations = Vec::new();
         {
             let mut surface = page.surface();
+            surface.set_fill(None);
+            surface.set_stroke(Some(Stroke {
+                paint: rgb::Color::new(115, 115, 115).into(),
+                width: 0.65,
+                ..Default::default()
+            }));
+            for cell in &page_cells[planned_page.index] {
+                let r = cell.rect.translate(-planned_page.rect.min.to_vec2());
+                let mut path = PathBuilder::new();
+                path.move_to(r.left(), r.top());
+                path.line_to(r.right(), r.top());
+                path.line_to(r.right(), r.bottom());
+                path.line_to(r.left(), r.bottom());
+                path.close();
+                if let Some(path) = path.finish() {
+                    surface.draw_path(&path);
+                }
+            }
+            surface.set_stroke(None);
             for placed in page_images[planned_page.index]
                 .iter()
                 .copied()
@@ -244,6 +273,18 @@ pub fn export_pdf_bytes(document: &Document, layout: &LayoutPlan) -> Result<Vec<
             .collect::<std::result::Result<Vec<_>, _>>()?
             .join("\n");
         let actual = normalized(&exported_text);
+        let physical = if document.tables.is_empty() {
+            expected.clone()
+        } else {
+            normalized(
+                &page_text
+                    .iter()
+                    .flatten()
+                    .map(|run| run.text.as_str())
+                    .collect::<String>(),
+            )
+        };
+        let expected = physical;
         if actual != expected {
             let at = expected
                 .chars()
@@ -266,9 +307,17 @@ pub fn export_pdf_bytes(document: &Document, layout: &LayoutPlan) -> Result<Vec<
             )));
         }
         let fingerprint = visual_fingerprint(&output)?;
-        let mut attachment = Vec::with_capacity(PROJECT_MAGIC.len() + 32 + state.len());
-        attachment.extend_from_slice(PROJECT_MAGIC);
+        let mut attachment = Vec::with_capacity(PROJECT_MAGIC.len() + 64 + state.len());
+        let table = !document.tables.is_empty();
+        attachment.extend_from_slice(if table {
+            PROJECT_TABLE_MAGIC
+        } else {
+            PROJECT_MAGIC
+        });
         attachment.extend_from_slice(&fingerprint);
+        if table {
+            attachment.extend_from_slice(&Sha256::digest(actual.as_bytes()));
+        }
         attachment.extend_from_slice(&state);
         output
             .attachments_mut()
@@ -312,7 +361,7 @@ fn draw_image(
     Ok(())
 }
 
-fn normalized(value: &str) -> String {
+pub(crate) fn normalized(value: &str) -> String {
     value
         .chars()
         .filter(|c| !c.is_whitespace() && !c.is_control() && *c != '\u{fffc}')

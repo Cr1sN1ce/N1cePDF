@@ -161,7 +161,7 @@ impl Document {
         let style = style.unwrap_or_else(|| self.style_at(start));
         style.validate()?;
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
-        let lines: Vec<&str> = if paragraph_breaks {
+        let lines: Vec<&str> = if paragraph_breaks && self.table_for(start.paragraph).is_none() {
             text.split('\n').collect()
         } else {
             vec![&text]

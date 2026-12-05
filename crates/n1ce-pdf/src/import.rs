@@ -1,5 +1,5 @@
 use crate::{
-    PROJECT_ATTACHMENT, PROJECT_MAGIC, PdfError, Result, ocr,
+    PROJECT_ATTACHMENT, PROJECT_MAGIC, PROJECT_TABLE_MAGIC, PdfError, Result, ocr,
     runtime::{visual_fingerprint, with_pdfium},
 };
 use image::ImageFormat;
@@ -110,8 +110,14 @@ pub fn import_pdf_bytes(bytes: &[u8], title: &str, options: &ImportOptions) -> R
                 ..Default::default()
             };
             let start = document.paragraphs.len();
+            let paths: Vec<_> = page
+                .objects()
+                .iter()
+                .filter(|object| object.as_path_object().is_some())
+                .filter_map(|object| object.bounds().ok().map(|b| page_rect(b.to_rect(), height)))
+                .collect();
             let mut page_paragraphs =
-                extract_native(&page, page_index, &mut document, &mut report)?;
+                extract_native(&page, page_index, &mut document, &mut report, &paths)?;
             let mut figures = Vec::new();
             for object in page.objects().iter() {
                 collect_images(
@@ -241,6 +247,7 @@ pub fn import_pdf_bytes(bytes: &[u8], title: &str, options: &ImportOptions) -> R
                 let b = b.source_bounds.unwrap_or_default();
                 a.y.total_cmp(&b.y).then_with(|| a.x.total_cmp(&b.x))
             });
+            crate::table_import::import_tables(&mut document, &mut page_paragraphs, &paths);
             if let Some(first) = page_paragraphs.first_mut() {
                 if page_index > 0 && options.preserve_page_breaks {
                     first.style.page_break_before = true;
@@ -281,17 +288,24 @@ fn restore_embedded(source: &PdfDocument<'_>) -> Result<(Option<Document>, Optio
             continue;
         }
         let data = attachment.save_to_bytes()?;
-        if !data.starts_with(PROJECT_MAGIC) || data.len() < PROJECT_MAGIC.len() + 32 {
+        let table_attachment = data.starts_with(PROJECT_TABLE_MAGIC);
+        let prefix = if table_attachment {
+            PROJECT_TABLE_MAGIC.len()
+        } else {
+            PROJECT_MAGIC.len()
+        };
+        let model_start = prefix + if table_attachment { 64 } else { 32 };
+        if (!table_attachment && !data.starts_with(PROJECT_MAGIC)) || data.len() < model_start {
             return Ok((
                 None,
                 Some("Embedded editor state is invalid; importing the visible PDF instead.".into()),
             ));
         }
-        let expected = &data[PROJECT_MAGIC.len()..PROJECT_MAGIC.len() + 32];
+        let expected = &data[prefix..prefix + 32];
         if visual_fingerprint(source)?.as_slice() != expected {
             return Ok((None, Some("This PDF was changed outside N1cePDF. Its embedded editor state no longer matches; the visible PDF was imported instead.".into())));
         }
-        return match n1ce_core::decode_project(&data[PROJECT_MAGIC.len() + 32..]) {
+        return match n1ce_core::decode_project(&data[model_start..]) {
             Ok(document) => {
                 let visible = source
                     .pages()
@@ -299,7 +313,24 @@ fn restore_embedded(source: &PdfDocument<'_>) -> Result<(Option<Document>, Optio
                     .map(|page| page.text().map(|text| text.all()))
                     .collect::<std::result::Result<Vec<_>, _>>()?
                     .join("\n");
-                if normalized_text(&visible) != normalized_text(&document.text()) {
+                let actual = normalized_text(&visible);
+                let expected = normalized_text(&document.text());
+                let consistent = if !table_attachment {
+                    document.tables.is_empty() && actual == expected
+                } else {
+                    let frequencies = |text: &str| {
+                        let mut counts = std::collections::BTreeMap::new();
+                        for ch in text.chars() {
+                            *counts.entry(ch).or_insert(0_u32) += 1;
+                        }
+                        counts
+                    };
+                    !document.tables.is_empty()
+                        && Sha256::digest(crate::export::normalized(&visible).as_bytes())[..]
+                            == data[prefix + 32..model_start]
+                        && frequencies(&actual) == frequencies(&expected)
+                };
+                if !consistent {
                     Ok((None,Some("Embedded editor text does not match the visible PDF; importing PDF content instead.".into())))
                 } else {
                     Ok((Some(document), None))
@@ -353,6 +384,7 @@ fn extract_native(
     page_index: usize,
     document: &mut Document,
     report: &mut PageImportReport,
+    paths: &[Rect],
 ) -> Result<Vec<Paragraph>> {
     let text = page.text()?;
     let complete = text.all();
@@ -367,6 +399,14 @@ fn extract_native(
                 link.action()?.as_uri_action()?.uri().ok()?,
             ))
         })
+        .collect();
+    let vertical: Vec<_> = paths
+        .iter()
+        .filter(|r| r.width <= 2.2 && r.height >= 9.0)
+        .collect();
+    let horizontal: Vec<_> = paths
+        .iter()
+        .filter(|r| r.height <= 2.2 && r.width >= 9.0)
         .collect();
     let mut lines = Vec::<Line>::new();
     let mut line = Line::default();
@@ -484,7 +524,20 @@ fn extract_native(
                 })
                 .unwrap_or_default();
         }
-        line.push(ch, style, bounds);
+        let generated_space = ch.is_whitespace() && character.is_generated().unwrap_or(false);
+        if !ch.is_whitespace()
+            && let (Some(old), Some(new)) = (line.bounds, bounds)
+        {
+            let y = new.y + new.height * 0.5;
+            let x = new.x + new.width * 0.5;
+            if vertical.iter().any(|rule| {
+                let edge = rule.x + rule.width * 0.5;
+                rule.y <= y && y <= rule.y + rule.height && old.x < edge && edge <= x
+            }) {
+                lines.push(std::mem::take(&mut line));
+            }
+        }
+        line.push(ch, style, if generated_space { None } else { bounds });
     }
     if !line.runs.is_empty() {
         lines.push(line);
@@ -502,6 +555,13 @@ fn extract_native(
             .is_some_and(|((previous, size), current)| {
                 let gap = current.y - (previous.y + previous.height);
                 (current.x - previous.x).abs() <= size.max(line.size) * 0.8
+                    && !horizontal.iter().any(|r| {
+                        let y = r.y + r.height * 0.5;
+                        r.x <= current.x
+                            && current.x <= r.x + r.width
+                            && previous.y + previous.height * 0.5 < y
+                            && y <= current.y + current.height * 0.5
+                    })
                     && gap >= -size * 0.2
                     && gap <= size.max(line.size) * 0.8
                     && (size - line.size).abs() <= size.max(line.size) * 0.2

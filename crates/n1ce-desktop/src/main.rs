@@ -6,6 +6,14 @@ fn main() -> eframe::Result {
         println!("N1cePDF {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    if let Some(index) = arguments.iter().position(|arg| arg == "--table-test") {
+        let Some(output) = arguments.get(index + 1) else {
+            std::process::exit(64);
+        };
+        let ok =
+            n1ce_desktop::smoke::table_files(std::path::Path::new(output), &arguments[index + 2..]);
+        std::process::exit(if ok { 0 } else { 1 });
+    }
     if let Some(index) = arguments.iter().position(|arg| arg == "--self-test") {
         let Some(output) = arguments.get(index + 1) else {
             eprintln!("Usage: n1cepdf --self-test <output-directory>");

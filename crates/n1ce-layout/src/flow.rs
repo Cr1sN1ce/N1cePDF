@@ -372,8 +372,14 @@ fn floating(image: &ImageRef) -> bool {
     )
 }
 
-fn export_row(flow: &mut Flow, row: &PlacedRow, chars: &[DrawChar], paragraph: u64) {
-    let page = flow.page().clone();
+fn export_row(
+    flow: &mut Flow,
+    page_index: usize,
+    row: &PlacedRow,
+    chars: &[DrawChar],
+    paragraph: u64,
+) {
+    let page = flow.plan.pages[page_index].clone();
     let mut pending: Option<PlacedText> = None;
     let mut last_end = 0.0;
     for (glyph, item) in row.glyphs.iter().zip(chars) {
@@ -465,6 +471,175 @@ fn finish_galley(mut galley: Galley, mut rows: Vec<PlacedRow>, width: f32) -> (A
     (Arc::new(galley), origin)
 }
 
+struct MeasuredCell {
+    cell: n1ce_core::TableCell,
+    chars: Vec<DrawChar>,
+    galley: Arc<Galley>,
+    map: egui_richedit::OffsetMap,
+}
+
+fn layout_table(
+    ctx: &egui::Context,
+    document: &Document,
+    table: &n1ce_core::Table,
+    flow: &mut Flow,
+) {
+    const PAD: f32 = 4.0;
+    let content = flow.settings.content_width();
+    let mut columns = vec![0.0];
+    for weight in &table.columns {
+        columns.push(columns.last().unwrap() + weight * content);
+    }
+    let mut cells = Vec::new();
+    let mut heights = vec![22.0_f32; table.rows];
+    for cell in &table.cells {
+        let paragraph = document.paragraph(cell.paragraph).expect("validated cell");
+        let outer_width = columns[cell.column + cell.column_span] - columns[cell.column];
+        let width = (outer_width - PAD * 2.0).max(1.0);
+        let settings = PageSettings {
+            width,
+            height: (flow.settings.content_height() - 2.0 * PAD).max(1.0),
+            margin_left: 0.0,
+            margin_right: 0.0,
+            margin_top: 0.0,
+            margin_bottom: 0.0,
+        };
+        let mut chars = flatten(paragraph);
+        for item in &mut chars {
+            if let Some(image) = &mut item.image {
+                let size = fitted_size(image, &settings);
+                image.width = size.x;
+                image.height = size.y;
+                image.placement = ImagePlacement::Inline;
+                item.shown = ' ';
+            }
+        }
+        let (_, map) = full_job(ctx, &chars, &settings, paragraph).into_parts();
+        let job = remaining_job(ctx, &chars, &settings, paragraph, width);
+        let galley = ctx.fonts_mut(|f| f.layout_job(job));
+        let range = cell.row..cell.row + cell.row_span;
+        let available: f32 = heights[range.clone()].iter().sum();
+        if galley.size().y + 2.0 * PAD > available {
+            heights[range.end - 1] += galley.size().y + 2.0 * PAD - available;
+        }
+        cells.push(MeasuredCell {
+            cell: cell.clone(),
+            chars,
+            galley,
+            map,
+        });
+    }
+    let mut edges = vec![0.0];
+    for height in heights {
+        edges.push(edges.last().unwrap() + height);
+    }
+    let mut obstacles = Vec::new();
+    for cell in &cells {
+        let top = edges[cell.cell.row] + PAD;
+        obstacles.extend(
+            cell.galley
+                .rows
+                .iter()
+                .map(|row| (top + row.pos.y, top + row.pos.y + row.size.y)),
+        );
+    }
+    // A row span joins adjacent logical rows into one move-together group.
+    let mut slices = Vec::new();
+    let mut start_row = 0;
+    while start_row < table.rows {
+        let mut end = start_row + 1;
+        loop {
+            let next = table
+                .cells
+                .iter()
+                .filter(|c| c.row >= start_row && c.row < end)
+                .map(|c| c.row + c.row_span)
+                .max()
+                .unwrap_or(end);
+            if next == end {
+                break;
+            }
+            end = next;
+        }
+        let mut top = edges[start_row];
+        let bottom = edges[end];
+        if bottom - top > flow.content().bottom() - flow.y && flow.has_content() {
+            flow.new_page();
+        }
+        while top < bottom - 0.01 {
+            let mut cut = (top + flow.content().bottom() - flow.y).min(bottom);
+            if cut < bottom - 0.01 {
+                loop {
+                    let next = obstacles
+                        .iter()
+                        .filter(|(b, t)| *b < cut - 0.01 && *t > cut + 0.01)
+                        .map(|(b, _)| *b)
+                        .fold(cut, f32::min);
+                    if next >= cut - 0.01 || next <= top + 0.01 {
+                        break;
+                    }
+                    cut = next;
+                }
+            }
+            if cut <= top + 0.01 {
+                flow.new_page();
+                continue;
+            }
+            slices.push((top, cut, flow.page().index, flow.y));
+            flow.y += cut - top;
+            top = cut;
+            if top < bottom - 0.01 {
+                flow.new_page();
+            }
+        }
+        start_row = end;
+    }
+    for measured in cells {
+        let cell = measured.cell;
+        let top = edges[cell.row];
+        let bottom = edges[cell.row + cell.row_span];
+        let left = flow.content().left() + columns[cell.column];
+        let right = flow.content().left() + columns[cell.column + cell.column_span];
+        let mut hit = Rect::NOTHING;
+        for &(a, b, page, y) in &slices {
+            let from = top.max(a);
+            let to = bottom.min(b);
+            if to > from + 0.01 {
+                let rect = Rect::from_min_max(pos2(left, y + from - a), pos2(right, y + to - a));
+                flow.plan.table_cells.push(crate::PlacedCell { page, rect });
+                hit = hit.union(rect);
+            }
+        }
+        let mut rows = Vec::new();
+        let mut offset = 0;
+        for mut row in measured.galley.rows.iter().cloned() {
+            let virtual_y = top + PAD + row.pos.y;
+            if let Some(&(a, _, page, y)) = slices
+                .iter()
+                .find(|&&(a, b, _, _)| virtual_y >= a - 0.01 && virtual_y < b - 0.01)
+            {
+                row.pos = pos2(left + PAD + row.pos.x, y + virtual_y - a);
+                export_row(flow, page, &row, &measured.chars[offset..], cell.paragraph);
+                rows.push(row.clone());
+            }
+            offset = (offset + row.char_count_including_newline().0).min(measured.chars.len());
+        }
+        for row in &mut rows {
+            row.pos.x -= left;
+        }
+        let (galley, mut origin) = finish_galley((*measured.galley).clone(), rows, right - left);
+        origin.x = left;
+        flow.plan.paragraphs.push(LaidParagraph {
+            id: cell.paragraph,
+            galley,
+            map: measured.map,
+            origin,
+            hit_bounds: Some(hit),
+        });
+    }
+    flow.y += 6.0;
+}
+
 /// Calculate one shared layout. No PDF bytes are rewritten while typing.
 pub fn layout_document(ctx: &egui::Context, document: &Document) -> LayoutPlan {
     let mut settings = document.page.clone();
@@ -472,7 +647,21 @@ pub fn layout_document(ctx: &egui::Context, document: &Document) -> LayoutPlan {
         settings = PageSettings::default();
     }
     let mut flow = Flow::new(settings);
+    let table_starts: std::collections::HashMap<_, _> = document
+        .tables
+        .iter()
+        .filter_map(|t| t.cells.first().map(|cell| (cell.paragraph, t)))
+        .collect();
+    let table_cells: HashSet<_> = document
+        .tables
+        .iter()
+        .flat_map(|t| &t.cells)
+        .map(|c| c.paragraph)
+        .collect();
     for paragraph in &document.paragraphs {
+        if table_cells.contains(&paragraph.id) && !table_starts.contains_key(&paragraph.id) {
+            continue;
+        }
         if let Some(settings) = &paragraph.page_settings {
             if settings.validate().is_ok() {
                 if flow.has_content() {
@@ -491,6 +680,17 @@ pub fn layout_document(ctx: &egui::Context, document: &Document) -> LayoutPlan {
             flow.new_page();
         }
 
+        if let Some(table) = table_starts.get(&paragraph.id) {
+            let float_bottom = flow
+                .obstacles
+                .iter()
+                .filter(|o| o.page == flow.page().index)
+                .map(|o| o.rect.bottom())
+                .fold(flow.y, f32::max);
+            flow.y = float_bottom;
+            layout_table(ctx, document, table, &mut flow);
+            continue;
+        }
         flow.y += paragraph.style.space_before;
         let chars = flatten(paragraph);
         let (full_job, map) = full_job(ctx, &chars, &flow.settings, paragraph).into_parts();
@@ -610,7 +810,8 @@ pub fn layout_document(ctx: &egui::Context, document: &Document) -> LayoutPlan {
                     paragraph.id
                 ));
             }
-            export_row(&mut flow, &row, &chars[start..], paragraph.id);
+            let page = flow.page().index;
+            export_row(&mut flow, page, &row, &chars[start..], paragraph.id);
             flow.y = row.pos.y + row.size.y.max(1.0);
             rows.push(row);
             if take == 0 {
@@ -634,6 +835,7 @@ pub fn layout_document(ctx: &egui::Context, document: &Document) -> LayoutPlan {
             galley,
             map,
             origin,
+            hit_bounds: None,
         });
         flow.y += paragraph.style.space_after;
     }

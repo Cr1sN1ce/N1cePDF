@@ -31,6 +31,7 @@ pub struct LaidParagraph {
     pub galley: Arc<Galley>,
     pub map: OffsetMap,
     pub origin: Pos2,
+    pub hit_bounds: Option<Rect>,
 }
 
 #[derive(Clone, Debug)]
@@ -59,12 +60,19 @@ pub struct PlacedText {
     pub font_key: String,
 }
 
+#[derive(Clone, Debug)]
+pub struct PlacedCell {
+    pub page: usize,
+    pub rect: Rect,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct LayoutPlan {
     pub pages: Vec<LayoutPage>,
     pub paragraphs: Vec<LaidParagraph>,
     pub images: Vec<PlacedImage>,
     pub text: Vec<PlacedText>,
+    pub table_cells: Vec<PlacedCell>,
     pub size: Vec2,
     pub warnings: Vec<String>,
 }

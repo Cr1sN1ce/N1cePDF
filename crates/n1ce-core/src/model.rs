@@ -449,6 +449,8 @@ pub struct Document {
     pub title: String,
     pub page: PageSettings,
     pub paragraphs: Vec<Paragraph>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tables: Vec<crate::Table>,
     /// Immutable binary assets are shared by history snapshots.
     pub assets: BTreeMap<String, Arc<ImageAsset>>,
     #[serde(skip)]
@@ -465,6 +467,7 @@ impl Default for Document {
             title: "Untitled".into(),
             page: PageSettings::default(),
             paragraphs: vec![Paragraph::new(1, "")],
+            tables: Vec::new(),
             assets: BTreeMap::new(),
             source_pdf: None,
             source_pages: vec![],
@@ -761,6 +764,7 @@ impl Document {
         for page in &self.source_pages {
             page.validate()?;
         }
+        self.validate_tables()?;
         Ok(())
     }
 }

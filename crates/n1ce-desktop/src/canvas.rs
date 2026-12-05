@@ -59,6 +59,14 @@ impl N1ceApp {
                         );
                     }
                 }
+                for cell in &plan.table_cells {
+                    ui.painter().rect_stroke(
+                        cell.rect.translate(offset),
+                        0.0,
+                        Stroke::new(0.75, Color32::from_gray(115)),
+                        StrokeKind::Inside,
+                    );
+                }
                 for image in plan
                     .images
                     .iter()
@@ -72,7 +80,10 @@ impl N1ceApp {
                         paragraph.galley.size().x.max(24.0),
                         paragraph.galley.size().y.max(14.0),
                     );
-                    let rect = Rect::from_min_size(origin, size);
+                    let rect = paragraph.hit_bounds.map_or_else(
+                        || Rect::from_min_size(origin, size),
+                        |rect| rect.translate(offset),
+                    );
                     let response = ui.interact(
                         rect,
                         egui::Id::unique(("paragraph", paragraph.id)),
@@ -474,7 +485,9 @@ impl N1ceApp {
 fn position_at(plan: &LayoutPlan, point: Pos2) -> Option<Position> {
     let paragraph = plan.paragraphs.iter().min_by(|a, b| {
         let distance = |p: &n1ce_layout::LaidParagraph| {
-            let rect = Rect::from_min_size(p.origin, p.galley.size());
+            let rect = p
+                .hit_bounds
+                .unwrap_or_else(|| Rect::from_min_size(p.origin, p.galley.size()));
             let x = point.x.clamp(rect.left(), rect.right().max(rect.left()));
             let y = point.y.clamp(rect.top(), rect.bottom().max(rect.top()));
             (point - Pos2::new(x, y)).length_sq()

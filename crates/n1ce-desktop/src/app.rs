@@ -276,6 +276,45 @@ impl N1ceApp {
             ui.horizontal_wrapped(|ui| match self.tab {
                 Tab::Home => self.home_toolbar(ui),
                 Tab::Insert => {
+                    ui.menu_button("Таблица", |ui| {
+                        for (rows, cols) in [(2, 2), (3, 3), (4, 3), (5, 4)] {
+                            if ui.button(format!("{rows} × {cols}")).clicked() {
+                                self.sync_selection();
+                                let at = self.editor.selection.focus;
+                                let result =
+                                    self.editor.transact("Вставить таблицу", |doc| {
+                                        doc.insert_table(at, rows, cols)
+                                    });
+                                self.finish_table_change(result);
+                                ui.close();
+                            }
+                        }
+                        if ui.button("Разделить объединённую ячейку").clicked()
+                        {
+                            self.sync_selection();
+                            let id = self.editor.selection.focus.paragraph;
+                            let result =
+                                self.editor.transact("Разделить ячейку", |doc| {
+                                    doc.split_table_cell(id)
+                                });
+                            self.finish_table_change(result);
+                            ui.close();
+                        }
+                        if ui.button("Объединить выбранные ячейки").clicked()
+                        {
+                            self.sync_selection();
+                            let selection = self.editor.selection;
+                            let result =
+                                self.editor.transact("Объединить ячейки", |doc| {
+                                    doc.merge_table_cells(
+                                        selection.anchor.paragraph,
+                                        selection.focus.paragraph,
+                                    )
+                                });
+                            self.finish_table_change(result);
+                            ui.close();
+                        }
+                    });
                     if ui.button("Изображение из файла").clicked() {
                         self.insert_image_dialog();
                     }
@@ -826,6 +865,18 @@ impl N1ceApp {
                 self.error = Some(format!("Проект не сохранён: {error}"));
                 false
             }
+        }
+    }
+
+    fn finish_table_change(&mut self, result: n1ce_core::Result<n1ce_core::Position>) {
+        match result {
+            Ok(position) => {
+                self.editor.selection = Selection::caret(position);
+                self.rich.select(rich_selection(self.editor.selection));
+                self.layout_dirty = true;
+                self.selected_image = None;
+            }
+            Err(error) => self.error = Some(error.to_string()),
         }
     }
 

@@ -5,11 +5,13 @@ mod editing;
 mod model;
 mod project;
 mod settings;
+mod tables;
 
 pub use editing::*;
 pub use model::*;
 pub use project::*;
 pub use settings::*;
+pub use tables::*;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CoreError {
